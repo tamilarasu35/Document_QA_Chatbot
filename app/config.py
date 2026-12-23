@@ -29,6 +29,9 @@ class Settings:
     model_name: str
     embedding_provider: str
     embedding_model: str
+    local_embedding_model: str
+    embedding_batch_size: int
+    embedding_max_retries: int
     chunk_size: int
     chunk_overlap: int
     top_k: int
@@ -36,6 +39,9 @@ class Settings:
     max_upload_mb: int
     price_input_per_mtok: float
     price_output_per_mtok: float
+    chroma_dir: str
+    chroma_collection: str
+    database_url: str
 
 
 def get_settings() -> Settings:
@@ -47,6 +53,9 @@ def get_settings() -> Settings:
         model_name=_get_str("MODEL_NAME", "claude-sonnet-4-20250514"),
         embedding_provider=_get_str("EMBEDDING_PROVIDER", "openai"),
         embedding_model=_get_str("EMBEDDING_MODEL", "text-embedding-3-small"),
+        local_embedding_model=_get_str("LOCAL_EMBEDDING_MODEL", "all-MiniLM-L6-v2"),
+        embedding_batch_size=_get_int("EMBEDDING_BATCH_SIZE", 100),
+        embedding_max_retries=_get_int("EMBEDDING_MAX_RETRIES", 3),
         chunk_size=_get_int("CHUNK_SIZE", 2000),
         chunk_overlap=_get_int("CHUNK_OVERLAP", 300),
         top_k=_get_int("TOP_K", 5),
@@ -54,6 +63,9 @@ def get_settings() -> Settings:
         max_upload_mb=_get_int("MAX_UPLOAD_MB", 20),
         price_input_per_mtok=_get_float("PRICE_INPUT_PER_MTOK", 3.0),
         price_output_per_mtok=_get_float("PRICE_OUTPUT_PER_MTOK", 15.0),
+        chroma_dir=_get_str("CHROMA_DIR", "data/chroma"),
+        chroma_collection=_get_str("CHROMA_COLLECTION", "docs"),
+        database_url=_get_str("DATABASE_URL", "sqlite:///data/app.db"),
     )
 
 

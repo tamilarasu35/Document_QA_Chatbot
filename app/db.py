@@ -1,1 +1,270 @@
 """SQLite database models and session management."""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+import uuid
+
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Engine,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    Uuid,
+    create_engine,
+    event,
+    select,
+)
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    Session,
+    mapped_column,
+    relationship,
+    sessionmaker,
+)
+
+from app.config import get_settings
+
+
+class Base(DeclarativeBase):
+    """Base declarative class for SQLAlchemy ORM models."""
+
+
+class Document(Base):
+    """Uploaded PDF document metadata and indexing status."""
+
+    __tablename__ = "documents"
+
+    doc_id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    file_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    file_size_kb: Mapped[int] = mapped_column(Integer, nullable=False)
+    page_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="processing")
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    uploaded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
+    )
+
+    pages: Mapped[list["Page"]] = relationship(
+        back_populates="document", cascade="all, delete-orphan"
+    )
+    chunks: Mapped[list["Chunk"]] = relationship(
+        back_populates="document", cascade="all, delete-orphan"
+    )
+
+
+class Page(Base):
+    """Extracted page metadata for a document."""
+
+    __tablename__ = "pages"
+
+    page_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    doc_id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False), ForeignKey("documents.doc_id", ondelete="CASCADE"), nullable=False
+    )
+    page_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    char_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    needs_ocr: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+    document: Mapped[Document] = relationship(back_populates="pages")
+    chunks: Mapped[list["Chunk"]] = relationship(
+        back_populates="page", cascade="all, delete-orphan"
+    )
+
+
+class Chunk(Base):
+    """Text chunk linked to a document, page, and Chroma vector."""
+
+    __tablename__ = "chunks"
+
+    chunk_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    doc_id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False), ForeignKey("documents.doc_id", ondelete="CASCADE"), nullable=False
+    )
+    page_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("pages.page_id", ondelete="CASCADE"), nullable=False
+    )
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    token_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    char_start: Mapped[int] = mapped_column(Integer, nullable=False)
+    char_end: Mapped[int] = mapped_column(Integer, nullable=False)
+    vector_id: Mapped[str] = mapped_column(String(255), nullable=False)
+
+    document: Mapped[Document] = relationship(back_populates="chunks")
+    page: Mapped[Page] = relationship(back_populates="chunks")
+    retrievals: Mapped[list["Retrieval"]] = relationship(
+        back_populates="chunk", cascade="all, delete-orphan"
+    )
+
+
+class ChatSession(Base):
+    """Chat conversation session."""
+
+    __tablename__ = "chat_sessions"
+
+    session_id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    title: Mapped[str] = mapped_column(String(255), nullable=False, default="New chat")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
+    )
+
+    messages: Mapped[list["Message"]] = relationship(
+        back_populates="session", cascade="all, delete-orphan"
+    )
+
+
+class Message(Base):
+    """Chat message belonging to a session."""
+
+    __tablename__ = "messages"
+
+    message_id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    session_id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False),
+        ForeignKey("chat_sessions.session_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    role: Mapped[str] = mapped_column(String(20), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    feedback: Mapped[str] = mapped_column(String(10), nullable=False, default="none")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
+    )
+
+    session: Mapped[ChatSession] = relationship(back_populates="messages")
+    query_log: Mapped["QueryLog | None"] = relationship(
+        back_populates="message", cascade="all, delete-orphan", uselist=False
+    )
+
+
+class QueryLog(Base):
+    """Metrics and refusal audit record for a RAG query."""
+
+    __tablename__ = "query_logs"
+
+    query_id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    message_id: Mapped[str | None] = mapped_column(
+        Uuid(as_uuid=False),
+        ForeignKey("messages.message_id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    top_k: Mapped[int] = mapped_column(Integer, nullable=False)
+    best_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    refused: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+
+    message: Mapped[Message | None] = relationship(back_populates="query_log")
+    retrievals: Mapped[list["Retrieval"]] = relationship(
+        back_populates="query_log", cascade="all, delete-orphan"
+    )
+
+
+class Retrieval(Base):
+    """Retrieved chunk rank and score for a query log entry."""
+
+    __tablename__ = "retrievals"
+
+    retrieval_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    query_id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False), ForeignKey("query_logs.query_id", ondelete="CASCADE"), nullable=False
+    )
+    chunk_id: Mapped[str] = mapped_column(
+        String(255), ForeignKey("chunks.chunk_id", ondelete="CASCADE"), nullable=False
+    )
+    rank: Mapped[int] = mapped_column(Integer, nullable=False)
+    score: Mapped[float] = mapped_column(Float, nullable=False)
+
+    query_log: Mapped[QueryLog] = relationship(back_populates="retrievals")
+    chunk: Mapped[Chunk] = relationship(back_populates="retrievals")
+
+
+def _enable_sqlite_foreign_keys(engine: Engine) -> None:
+    """Enable SQLite PRAGMA foreign_keys=ON for every database connection."""
+
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_pragma(dbapi_connection: Any, _connection_record: Any) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+
+def _ensure_sqlite_parent_dir(database_url: str) -> None:
+    """Create the parent directory when using a file-backed SQLite URL."""
+    prefix = "sqlite:///"
+    if database_url.startswith(prefix) and not database_url.endswith(":memory:"):
+        db_file = Path(database_url[len(prefix) :])
+        if db_file.parent and str(db_file.parent) != ".":
+            db_file.parent.mkdir(parents=True, exist_ok=True)
+
+
+def get_engine(database_url: str | None = None) -> Engine:
+    """Create a SQLAlchemy Engine for the configured or provided database URL."""
+    resolved_url = get_settings().database_url if database_url is None else database_url
+    _ensure_sqlite_parent_dir(resolved_url)
+    engine = create_engine(resolved_url, future=True)
+    if resolved_url.startswith("sqlite"):
+        _enable_sqlite_foreign_keys(engine)
+    return engine
+
+
+def init_db(database_url: str | None = None) -> Engine:
+    """Initialize database tables and return the SQLAlchemy Engine."""
+    engine = get_engine(database_url)
+    Base.metadata.create_all(engine)
+    return engine
+
+
+def get_session_factory(database_url: str | None = None) -> sessionmaker[Session]:
+    """Return a configured SQLAlchemy sessionmaker bound to the database engine."""
+    engine = init_db(database_url)
+    return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+
+@contextmanager
+def get_session(database_url: str | None = None) -> Iterator[Session]:
+    """Provide a transactional SQLAlchemy Session context manager."""
+    factory = get_session_factory(database_url)
+    session = factory()
+    try:
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+def delete_documents_by_file_name(
+    file_name: str,
+    *,
+    database_url: str | None = None,
+) -> int:
+    """Delete all document rows (and cascaded pages/chunks) matching file_name."""
+    with get_session(database_url) as session:
+        docs = session.scalars(select(Document).where(Document.file_name == file_name)).all()
+        count = len(docs)
+        for doc in docs:
+            session.delete(doc)
+        return count

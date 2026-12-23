@@ -1,13 +1,21 @@
 """PDF extraction, chunking, and ingestion pipeline."""
 
+from collections.abc import Callable
 import hashlib
+import logging
 from pathlib import Path
 from typing import Any
 
 import pymupdf
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from sqlalchemy import func, select
 
 from app.config import get_settings
+from app.db import Chunk, Document, Page, delete_documents_by_file_name, get_session
+from app.embeddings import embed_texts
+from app.vector_store import add_chunks, delete_by_file_name
+
+logger = logging.getLogger(__name__)
 
 
 class PdfValidationError(Exception):
@@ -143,3 +151,149 @@ def chunk_pages(
             )
 
     return chunks
+
+
+def _document_to_dict(
+    doc: Document,
+    chunk_count: int = 0,
+    *,
+    duplicate: bool = False,
+) -> dict[str, Any]:
+    """Serialize a Document ORM instance to a plain dictionary."""
+    return {
+        "doc_id": doc.doc_id,
+        "file_name": doc.file_name,
+        "sha256": doc.sha256,
+        "file_size_kb": doc.file_size_kb,
+        "page_count": doc.page_count,
+        "chunk_count": chunk_count,
+        "status": doc.status,
+        "error_message": doc.error_message,
+        "uploaded_at": doc.uploaded_at.isoformat() if doc.uploaded_at else None,
+        "duplicate": duplicate,
+    }
+
+
+def index_document(
+    path: str | Path,
+    file_name: str,
+    embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
+    *,
+    database_url: str | None = None,
+    chroma_dir: str | Path | None = None,
+    collection_name: str | None = None,
+) -> dict[str, Any]:
+    """Validate, deduplicate, extract, chunk, embed, and store a PDF in Chroma and SQLite."""
+    file_path = Path(path)
+    size_bytes = file_path.stat().st_size
+    validate_pdf(file_path, size_bytes)
+    sha = file_sha256(file_path)
+
+    with get_session(database_url) as session:
+        existing = session.scalar(select(Document).where(Document.sha256 == sha))
+        if existing is not None:
+            existing_chunks = (
+                session.scalar(
+                    select(func.count(Chunk.chunk_id)).where(Chunk.doc_id == existing.doc_id)
+                )
+                or 0
+            )
+            return _document_to_dict(existing, chunk_count=existing_chunks, duplicate=True)
+
+        size_kb = max(1, (size_bytes + 1023) // 1024) if size_bytes > 0 else 0
+        doc = Document(
+            file_name=file_name,
+            sha256=sha,
+            file_size_kb=size_kb,
+            page_count=0,
+            status="processing",
+        )
+        session.add(doc)
+        session.flush()
+        doc_id = doc.doc_id
+
+    try:
+        pages = extract_pages(file_path, file_name)
+        chunks = chunk_pages(pages)
+        embedder = embed_texts if embed_fn is None else embed_fn
+        vectors = embedder([c["text"] for c in chunks]) if chunks else []
+
+        if chunks:
+            add_chunks(
+                chunks,
+                vectors,
+                persist_dir=chroma_dir,
+                collection_name=collection_name,
+            )
+
+        with get_session(database_url) as session:
+            db_doc = session.get(Document, doc_id)
+            assert db_doc is not None
+
+            page_id_by_number: dict[int, int] = {}
+            for page_data in pages:
+                page_row = Page(
+                    doc_id=doc_id,
+                    page_number=int(page_data["page_number"]),
+                    char_count=int(page_data["char_count"]),
+                    needs_ocr=bool(page_data["needs_ocr"]),
+                )
+                session.add(page_row)
+                session.flush()
+                page_id_by_number[int(page_data["page_number"])] = page_row.page_id
+
+            for chunk_data in chunks:
+                chunk_text = str(chunk_data["text"])
+                token_count = max(1, len(chunk_text) // 4) if chunk_text else 0
+                chunk_id = str(chunk_data["chunk_id"])
+                session.add(
+                    Chunk(
+                        chunk_id=chunk_id,
+                        doc_id=doc_id,
+                        page_id=page_id_by_number[int(chunk_data["page_number"])],
+                        chunk_index=int(chunk_data["chunk_index"]),
+                        text=chunk_text,
+                        token_count=token_count,
+                        char_start=int(chunk_data["char_start"]),
+                        char_end=int(chunk_data["char_end"]),
+                        vector_id=chunk_id,
+                    )
+                )
+
+            db_doc.page_count = len(pages)
+            db_doc.status = "ready"
+            db_doc.error_message = None
+            session.flush()
+            return _document_to_dict(db_doc, chunk_count=len(chunks), duplicate=False)
+    except Exception as exc:
+        logger.exception("Failed to index document '%s' (doc_id=%s)", file_name, doc_id)
+        with get_session(database_url) as session:
+            db_doc = session.get(Document, doc_id)
+            assert db_doc is not None
+            db_doc.status = "failed"
+            db_doc.error_message = str(exc)
+            session.flush()
+            return _document_to_dict(db_doc, chunk_count=0, duplicate=False)
+
+
+def delete_document(
+    file_name: str,
+    *,
+    database_url: str | None = None,
+    chroma_dir: str | Path | None = None,
+    collection_name: str | None = None,
+) -> dict[str, int]:
+    """Delete a document's vectors from ChromaDB and its rows from SQLite."""
+    vectors_deleted = delete_by_file_name(
+        file_name,
+        persist_dir=chroma_dir,
+        collection_name=collection_name,
+    )
+    documents_deleted = delete_documents_by_file_name(
+        file_name,
+        database_url=database_url,
+    )
+    return {
+        "vectors_deleted": vectors_deleted,
+        "documents_deleted": documents_deleted,
+    }
