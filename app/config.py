@@ -52,6 +52,7 @@ class Settings:
     eval_chunk_sizes: str
     chars_per_token: int
     chunk_overlap_ratio: float
+    api_url: str
 
 
 def get_settings() -> Settings:
@@ -86,6 +87,7 @@ def get_settings() -> Settings:
         eval_chunk_sizes=_get_str("EVAL_CHUNK_SIZES", "300,500,800"),
         chars_per_token=_get_int("CHARS_PER_TOKEN", 4),
         chunk_overlap_ratio=_get_float("CHUNK_OVERLAP_RATIO", 0.15),
+        api_url=_get_str("API_URL", "http://localhost:8000"),
     )
 
 
