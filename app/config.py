@@ -46,6 +46,12 @@ class Settings:
     upload_dir: str
     max_question_chars: int
     source_excerpt_chars: int
+    samples_dir: str
+    eval_questions_path: str
+    eval_results_dir: str
+    eval_chunk_sizes: str
+    chars_per_token: int
+    chunk_overlap_ratio: float
 
 
 def get_settings() -> Settings:
@@ -74,6 +80,12 @@ def get_settings() -> Settings:
         upload_dir=_get_str("UPLOAD_DIR", "data/uploads"),
         max_question_chars=_get_int("MAX_QUESTION_CHARS", 2000),
         source_excerpt_chars=_get_int("SOURCE_EXCERPT_CHARS", 300),
+        samples_dir=_get_str("SAMPLES_DIR", "data/samples"),
+        eval_questions_path=_get_str("EVAL_QUESTIONS_PATH", "eval/questions.csv"),
+        eval_results_dir=_get_str("EVAL_RESULTS_DIR", "eval"),
+        eval_chunk_sizes=_get_str("EVAL_CHUNK_SIZES", "300,500,800"),
+        chars_per_token=_get_int("CHARS_PER_TOKEN", 4),
+        chunk_overlap_ratio=_get_float("CHUNK_OVERLAP_RATIO", 0.15),
     )
 
 

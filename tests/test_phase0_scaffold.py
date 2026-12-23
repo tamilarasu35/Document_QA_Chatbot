@@ -107,13 +107,13 @@ def test_eval_questions_csv_header() -> None:
     csv_path = ROOT_DIR / "eval" / "questions.csv"
     with csv_path.open("r", encoding="utf-8", newline="") as handle:
         rows = list(csv.reader(handle))
-    assert rows == [[
+    assert rows[0] == [
         "question_id",
         "question",
         "expected_file",
         "expected_page",
         "expected_answer",
-    ]]
+    ]
 
 
 def test_requirements_env_example_and_gitignore() -> None:
