@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 
 from app.config import get_settings
 from app.db import Chunk, Document, Page, delete_documents_by_file_name, get_session
-from app.embeddings import embed_texts
+from app import embeddings
 from app.vector_store import add_chunks, delete_by_file_name
 
 logger = logging.getLogger(__name__)
@@ -49,14 +49,12 @@ def validate_pdf(path: str | Path, size_bytes: int) -> None:
             f"File size ({size_bytes} bytes) exceeds maximum allowed size of {settings.max_upload_mb} MB."
         )
 
-    with file_path.open("rb") as handle:
-        header = handle.read(4)
-
-    if not header.startswith(b"%PDF"):
+    file_bytes = file_path.read_bytes()
+    if not file_bytes.startswith(b"%PDF"):
         raise NotPdfError("Uploaded file does not start with a valid %PDF header.")
 
     try:
-        doc = pymupdf.open(str(file_path))
+        doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     except Exception as exc:
         raise CorruptPdfError(f"Unable to open PDF file: {exc}") from exc
 
@@ -215,7 +213,7 @@ def index_document(
     try:
         pages = extract_pages(file_path, file_name)
         chunks = chunk_pages(pages)
-        embedder = embed_texts if embed_fn is None else embed_fn
+        embedder = embeddings.embed_texts if embed_fn is None else embed_fn
         vectors = embedder([c["text"] for c in chunks]) if chunks else []
 
         if chunks:

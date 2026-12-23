@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import get_settings
-from app.embeddings import embed_texts
+from app import embeddings
 from app.vector_store import query as vector_query
 
 
@@ -24,7 +24,7 @@ def retrieve(
 
     settings = get_settings()
     resolved_k = settings.top_k if k is None else k
-    embedder = embed_texts if embed_fn is None else embed_fn
+    embedder = embeddings.embed_texts if embed_fn is None else embed_fn
     query_vector = embedder([question])[0]
 
     raw_hits = vector_query(

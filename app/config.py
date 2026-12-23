@@ -43,6 +43,9 @@ class Settings:
     chroma_dir: str
     chroma_collection: str
     database_url: str
+    upload_dir: str
+    max_question_chars: int
+    source_excerpt_chars: int
 
 
 def get_settings() -> Settings:
@@ -68,6 +71,9 @@ def get_settings() -> Settings:
         chroma_dir=_get_str("CHROMA_DIR", "data/chroma"),
         chroma_collection=_get_str("CHROMA_COLLECTION", "docs"),
         database_url=_get_str("DATABASE_URL", "sqlite:///data/app.db"),
+        upload_dir=_get_str("UPLOAD_DIR", "data/uploads"),
+        max_question_chars=_get_int("MAX_QUESTION_CHARS", 2000),
+        source_excerpt_chars=_get_int("SOURCE_EXCERPT_CHARS", 300),
     )
 
 
