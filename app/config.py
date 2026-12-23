@@ -27,6 +27,7 @@ class Settings:
     anthropic_api_key: str
     openai_api_key: str
     model_name: str
+    max_tokens: int
     embedding_provider: str
     embedding_model: str
     local_embedding_model: str
@@ -51,6 +52,7 @@ def get_settings() -> Settings:
         anthropic_api_key=_get_str("ANTHROPIC_API_KEY", ""),
         openai_api_key=_get_str("OPENAI_API_KEY", ""),
         model_name=_get_str("MODEL_NAME", "claude-sonnet-4-20250514"),
+        max_tokens=_get_int("MAX_TOKENS", 800),
         embedding_provider=_get_str("EMBEDDING_PROVIDER", "openai"),
         embedding_model=_get_str("EMBEDDING_MODEL", "text-embedding-3-small"),
         local_embedding_model=_get_str("LOCAL_EMBEDDING_MODEL", "all-MiniLM-L6-v2"),
