@@ -1,0 +1,145 @@
+chunk_size_tokens,chunk_size_chars,chunk_overlap_chars,question_id,question,is_answerable,expected_file,expected_page,hit,refused,refusal_correct,top_score,latency_ms,cost_usd,faithful,answer
+300,1200,180,Q01,What are the three tables in the practice schema?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,1,True,False,True,0.6471,1985,0.000273,,"Based on the provided sources, the three tables in the practice schema are:
+1. **Departments** [S2]
+2. **Employees** [S2]
+3. **Projects** [S2]"
+300,1200,180,Q02,Why are manager rows inserted first into the Employees table?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,1,True,False,True,0.7117,2763,0.000266,,Manager rows are inserted first so that the self-referencing `manager_id` foreign key is valid [S1].
+300,1200,180,Q03,Which departments are inserted into the Departments table?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,1,True,True,False,0.7732,1313,0.00033,,I don't know
+300,1200,180,Q04,Which project names are inserted into the Projects table?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,1,True,False,True,0.7008,1166,0.000283,,"Based on the provided sources, the project names inserted into the Projects table are:
+
+* 'AI Project' [S1]
+* 'Recruitment' [S1]
+* 'Budget System' [S1]
+* 'CRM System' [S1]"
+300,1200,180,Q05,Why does Q1 use LEFT JOIN to count employees in each department?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,2,True,False,True,0.7439,1269,0.000304,,"Q1 uses a `LEFT JOIN` so that departments with zero employees will also appear in the results, with `COUNT(e.employee_id)` returning zero for an unmatched department [S3]."
+300,1200,180,Q06,Why does Q4 use HAVING instead of WHERE for departments with more than 2 employees?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,2,True,False,True,0.733,4525,0.000261,,Q4 uses HAVING instead of WHERE because the condition is applied after grouping [S2].
+300,1200,180,Q07,Which aggregate function finds the highest salary in each department in Q3?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,2,True,False,True,0.7413,1669,0.000292,,"Based on the provided source, the aggregate function used to find the highest salary in each department in Q3 is `MAX(e.salary)` [S1]."
+300,1200,180,Q08,In Q14 SELF JOIN what do the aliases e and m represent?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,3,True,False,True,0.6752,1096,0.000244,,"In Q14 SELF JOIN, `e` represents the employee and `m` represents the manager [S1]."
+300,1200,180,Q09,How does Q9 find departments that have no employees?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,3,True,False,True,0.6953,1778,0.000327,,"Q9 finds departments that have no employees by using a `LEFT JOIN` between the `Departments` table (`d`) and the `Employees` table (`e`) on their matching `department_id`, and then filtering the results with a `WHERE` clause to keep only the rows where `e.employee_id IS NULL` [S2]."
+300,1200,180,Q10,How does Q15 find employees earning more than their manager?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,3,True,False,True,0.6488,5646,0.000361,,"To find employees earning more than their manager, Q15 uses a **SELF JOIN** on the `Employees` table [S1]. 
+
+Specifically:
+* It uses the `Employees` table twice, with `e` representing the employee and `m` representing the manager [S1].
+* It joins the two instances using the manager's ID (`ON e.manager_id = m.employee_id`) [S1].
+* It applies a filter (`WHERE e.salary > m.salary`) to restrict the results to only those rows where the employee's salary is greater than their manager's salary [S1]."
+300,1200,180,Q11,Why does Q18 use e1.employee_id < e2.employee_id when pairing employees?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,4,True,False,True,0.7158,1029,0.00026,,Q18 uses `e1.employee_id < e2.employee_id` to prevent self-pairs and duplicate reversed pairs [S1].
+300,1200,180,Q12,Which master query pattern finds missing matches between two tables?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,4,True,False,True,0.7011,4372,0.000296,,"The master query pattern that finds missing matches is `LEFT JOIN + IS NULL` [S1]. 
+
+The query structure is:
+```sql
+SELECT t1.*
+FROM Table1 t1
+LEFT JOIN Table2 t2 ON t1.id = t2.table1_id
+WHERE t2.id IS NULL;
+``` [S1]"
+300,1200,180,Q13,In Q20 what total salary threshold is used to filter departments?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,4,True,False,True,0.6553,5363,0.000305,,"In Q20, the total salary threshold used to filter departments is above 200,000 (`SUM(e.salary) > 200000`) [S2]."
+300,1200,180,Q14,What is the difference between WHERE and HAVING according to the quick reminders?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,5,True,False,True,0.7211,3656,0.000264,,"According to the quick reminders:
+* **WHERE** filters rows before grouping [S1].
+* **HAVING** filters groups after aggregation [S1]."
+300,1200,180,Q15,What does COUNT(child_id) return for an unmatched LEFT JOIN row?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,5,True,False,True,0.6452,1195,0.000251,,COUNT(child_id) returns 0 for an unmatched LEFT JOIN row [S1].
+300,1200,180,Q16,What is the default port number for PostgreSQL in production?,False,,,,True,True,0.5354,1402,0.00026,,I don't know
+300,1200,180,Q17,How do you configure Kubernetes HorizontalPodAutoscaler for MySQL?,False,,,,True,True,0.5245,5898,0.000263,,I don't know
+300,1200,180,Q18,What is the annual bonus percentage for Marketing interns at this company?,False,,,,True,True,0.5114,4730,0.000295,,I don't know
+300,1200,180,Q19,Which Python web framework is recommended in this SQL placement guide?,False,,,,True,True,0.6165,4687,0.000236,,I don't know
+300,1200,180,Q20,What is the CEO's mobile phone number?,False,,,,True,True,0.5147,2128,0.000284,,I don't know
+500,2000,300,Q01,What are the three tables in the practice schema?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,1,True,False,True,0.6546,2536,0.000478,,"Based on the practice schema, the three tables are:
+
+1. **Departments** [S1]
+2. **Employees** [S1]
+3. **Projects** [S1]"
+500,2000,300,Q02,Why are manager rows inserted first into the Employees table?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,1,True,False,True,0.6354,4697,0.000319,,Manager rows are inserted first so the self-referencing `manager_id` foreign key is valid [S2].
+500,2000,300,Q03,Which departments are inserted into the Departments table?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,1,True,True,False,0.6892,1531,0.000432,,I don't know
+500,2000,300,Q04,Which project names are inserted into the Projects table?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,1,True,False,True,0.6433,5277,0.000424,,"Based on the provided source, the project names inserted into the Projects table are:
+- 'AI Project' [S1]
+- 'Recruitment' [S1]
+- 'Budget System' [S1]
+- 'CRM System' [S1]"
+500,2000,300,Q05,Why does Q1 use LEFT JOIN to count employees in each department?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,2,True,False,True,0.7416,4012,0.000386,,Q1 uses a LEFT JOIN so that departments with zero employees will also appear in the results [S3].
+500,2000,300,Q06,Why does Q4 use HAVING instead of WHERE for departments with more than 2 employees?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,2,True,False,True,0.7341,1460,0.000405,,"Q4 uses HAVING instead of WHERE because the condition (`COUNT(e.employee_id) > 2`) is applied to an aggregated group after grouping has occurred [S3]. WHERE filters rows before grouping, whereas HAVING filters groups after aggregation."
+500,2000,300,Q07,Which aggregate function finds the highest salary in each department in Q3?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,2,True,False,True,0.7446,1802,0.000349,,"To find the highest salary in each department in Q3, the aggregate function **`MAX()`** is used [S1]."
+500,2000,300,Q08,In Q14 SELF JOIN what do the aliases e and m represent?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,3,True,False,True,0.6919,1498,0.000398,,"In Q14 SELF JOIN, **e** represents the employee and **m** represents the manager [S1]."
+500,2000,300,Q09,How does Q9 find departments that have no employees?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,3,True,False,True,0.6973,1801,0.000447,,"Based on the provided sources, Q9 finds departments that have no employees by using a `LEFT JOIN` from the `Departments` table (`d`) to the `Employees` table (`e`) on `department_id`, and then filtering the results with `WHERE e.employee_id IS NULL` [S2]. 
+
+Here is the SQL query used in Q9 [S2]:
+```sql
+SELECT d.department_name
+FROM Departments d
+LEFT JOIN Employees e
+ ON d.department_id = e.department_id
+WHERE e.employee_id IS NULL;
+```"
+500,2000,300,Q10,How does Q15 find employees earning more than their manager?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,3,True,True,False,0.7113,2522,0.000348,,I don't know
+500,2000,300,Q11,Why does Q18 use e1.employee_id < e2.employee_id when pairing employees?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,4,True,False,True,0.7086,10509,0.000326,,Q18 uses the less-than condition (`e1.employee_id < e2.employee_id`) to prevent self-pairs and duplicate reversed pairs [S1].
+500,2000,300,Q12,Which master query pattern finds missing matches between two tables?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,4,True,False,True,0.6811,2639,0.000464,,"The master query pattern that finds missing matches between two tables is `LEFT JOIN + IS NULL`, written as follows [S1]:
+
+```sql
+SELECT t1.*
+FROM Table1 t1
+LEFT JOIN Table2 t2 ON t1.id = t2.table1_id
+WHERE t2.id IS NULL;
+```"
+500,2000,300,Q13,In Q20 what total salary threshold is used to filter departments?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,4,True,False,True,0.661,2300,0.00036,,"In Q20, the total salary threshold used to filter departments is above 200,000 (`HAVING SUM(e.salary) > 200000`) [S2]."
+500,2000,300,Q14,What is the difference between WHERE and HAVING according to the quick reminders?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,5,True,False,True,0.6531,3108,0.000392,,"According to the quick reminders:
+* **WHERE** filters rows before grouping [S4].
+* **HAVING** filters groups after aggregation [S4]."
+500,2000,300,Q15,What does COUNT(child_id) return for an unmatched LEFT JOIN row?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,5,True,False,True,0.6496,4973,0.000403,,COUNT(child_id) returns 0 for an unmatched LEFT JOIN row [S1].
+500,2000,300,Q16,What is the default port number for PostgreSQL in production?,False,,,,True,True,0.5303,1910,0.000376,,I don't know
+500,2000,300,Q17,How do you configure Kubernetes HorizontalPodAutoscaler for MySQL?,False,,,,True,True,0.5283,1581,0.000395,,I don't know
+500,2000,300,Q18,What is the annual bonus percentage for Marketing interns at this company?,False,,,,True,True,0.522,2750,0.000368,,I don't know
+500,2000,300,Q19,Which Python web framework is recommended in this SQL placement guide?,False,,,,True,True,0.6155,2262,0.000466,,I don't know
+500,2000,300,Q20,What is the CEO's mobile phone number?,False,,,,True,True,0.5249,2328,0.000314,,I don't know
+800,3200,480,Q01,What are the three tables in the practice schema?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,1,True,False,True,0.6546,3463,0.000493,,"Based on the provided sources, the three tables in the practice schema are:
+
+1. **Departments** [S1]
+2. **Employees** [S1]
+3. **Projects** [S1]"
+800,3200,480,Q02,Why are manager rows inserted first into the Employees table?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,1,True,False,True,0.6301,2733,0.000481,,Manager rows are inserted first so that the self-referencing `manager_id` foreign key is valid [S1].
+800,3200,480,Q03,Which departments are inserted into the Departments table?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,1,True,False,True,0.6892,4729,0.000495,,"The departments inserted into the Departments table are:
+1. IT [S1]
+2. HR [S1]
+3. Finance [S1]
+4. Sales [S1]
+5. Marketing [S1]"
+800,3200,480,Q04,Which project names are inserted into the Projects table?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,1,True,False,True,0.6433,1836,0.0005,,"Based on the provided sources, the project names inserted into the Projects table are:
+- 'AI Project' [S1]
+- 'Recruitment' [S1]
+- 'Budget System' [S1]
+- 'CRM System' [S1]"
+800,3200,480,Q05,Why does Q1 use LEFT JOIN to count employees in each department?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,2,True,False,True,0.7275,2117,0.000488,,"Q1 uses a LEFT JOIN so that departments with zero employees will also appear in the results, as COUNT(child primary key) returns zero for an unmatched department [S1]."
+800,3200,480,Q06,Why does Q4 use HAVING instead of WHERE for departments with more than 2 employees?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,2,True,False,True,0.7165,10280,0.000494,,"Q4 uses HAVING instead of WHERE because the condition (counting the number of employees) is applied after grouping [S2]. WHERE filters rows before grouping, whereas HAVING is used to filter groups after aggregation [S4]."
+800,3200,480,Q07,Which aggregate function finds the highest salary in each department in Q3?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,2,True,False,True,0.7445,10286,0.000484,,"Based on the provided source, the aggregate function used to find the highest salary in each department in Q3 is `MAX()` [S1]."
+800,3200,480,Q08,In Q14 SELF JOIN what do the aliases e and m represent?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,3,True,False,True,0.6879,5480,0.000481,,"In Q14 SELF JOIN, **e** represents the employee and **m** represents the manager [S1]."
+800,3200,480,Q09,How does Q9 find departments that have no employees?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,3,True,False,True,0.671,1942,0.000525,,"To find departments that have no employees, Q9 uses a `LEFT JOIN` from the `Departments` table to the `Employees` table and filters for rows where `e.employee_id IS NULL` [S1]. 
+
+The SQL query is:
+```sql
+SELECT d.department_name
+FROM Departments d
+LEFT JOIN Employees e
+ ON d.department_id = e.department_id
+WHERE e.employee_id IS NULL;
+```"
+800,3200,480,Q10,How does Q15 find employees earning more than their manager?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,3,True,False,True,0.6469,6872,0.000532,,"Q15 finds employees earning more than their manager by performing a SELF JOIN where the `Employees` table is joined to itself (`Employees e` and `Employees m`) on the condition that the employee's manager ID matches the manager's employee ID (`ON e.manager_id = m.employee_id`), and then filtering the results using a `WHERE` clause to keep only the rows where the employee's salary is greater than the manager's salary (`WHERE e.salary > m.salary`) [S1]."
+800,3200,480,Q11,Why does Q18 use e1.employee_id < e2.employee_id when pairing employees?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,4,True,False,True,0.7086,2661,0.000508,,"Q18 uses the less-than condition (`e1.employee_id < e2.employee_id`) to prevent self-pairs (where an employee is paired with themselves) and to prevent duplicate reversed pairs (for example, pairing employee A with employee B, and then employee B with employee A) [S1]."
+800,3200,480,Q12,Which master query pattern finds missing matches between two tables?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,4,True,False,True,0.6811,3549,0.000515,,"Based on the provided sources, the master query pattern that finds missing matches between two tables is:
+
+```sql
+LEFT JOIN + IS NULL (find missing matches)
+SELECT t1.*
+FROM Table1 t1
+LEFT JOIN Table2 t2 ON t1.id = t2.table1_id
+WHERE t2.id IS NULL;
+``` 
+
+[S1]"
+800,3200,480,Q13,In Q20 what total salary threshold is used to filter departments?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,4,True,False,True,0.6606,1298,0.000491,,"Based on Q20 in the sources, the total salary threshold used to filter departments is above 200,000 (`> 200000`) [S1]."
+800,3200,480,Q14,What is the difference between WHERE and HAVING according to the quick reminders?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,5,True,False,True,0.6531,2476,0.000487,,"According to the quick placement reminders:
+
+* **WHERE** filters rows before grouping [S3].
+* **HAVING** filters groups after aggregation [S3]."
+800,3200,480,Q15,What does COUNT(child_id) return for an unmatched LEFT JOIN row?,True,SQL_Joins_Aggregate_Placement_Practice.pdf,5,True,False,True,0.6496,946,0.000479,,`COUNT(child_id)` returns 0 for an unmatched LEFT JOIN row [S1].
+800,3200,480,Q16,What is the default port number for PostgreSQL in production?,False,,,,True,True,0.5303,3440,0.00047,,I don't know
+800,3200,480,Q17,How do you configure Kubernetes HorizontalPodAutoscaler for MySQL?,False,,,,False,False,0.5283,2341,0.000482,,"I don't know [S1], [S2], [S3], [S4], [S5]."
+800,3200,480,Q18,What is the annual bonus percentage for Marketing interns at this company?,False,,,,True,True,0.5228,1390,0.000479,,I don't know
+800,3200,480,Q19,Which Python web framework is recommended in this SQL placement guide?,False,,,,True,True,0.6155,2208,0.000479,,I don't know
+800,3200,480,Q20,What is the CEO's mobile phone number?,False,,,,True,True,0.5208,1866,0.000479,,I don't know

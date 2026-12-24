@@ -92,11 +92,26 @@ def _call_gemini_generate(
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         "generationConfig": {"maxOutputTokens": max_tokens},
     }
+    headers = {"x-goog-api-key": api_key}
     if client is not None:
-        response = client.post(url, params={"key": api_key}, json=payload)
+        response = client.post(url, headers=headers, json=payload)
     else:
-        with httpx.Client(timeout=60.0) as http_client:
-            response = http_client.post(url, params={"key": api_key}, json=payload)
+        response = None
+        max_attempts = 5
+        for attempt in range(max_attempts):
+            with httpx.Client(timeout=60.0) as http_client:
+                response = http_client.post(url, headers=headers, json=payload)
+            if response.status_code not in (429, 500, 502, 503, 504) or attempt == max_attempts - 1:
+                break
+            retry_after = response.headers.get("Retry-After")
+            if retry_after and retry_after.isdigit():
+                delay = min(60.0, float(retry_after))
+            elif response.status_code == 429:
+                delay = float(min(30, 8 * (attempt + 1)))
+            else:
+                delay = float(2**attempt)
+            time.sleep(delay)
+    assert response is not None
     response.raise_for_status()
     data = response.json()
 

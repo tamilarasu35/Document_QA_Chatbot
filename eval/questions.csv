@@ -1,21 +1,21 @@
 question_id,question,expected_file,expected_page,expected_answer
-Q01,TODO: Add answerable question 1 from sample PDFs,TODO.pdf,1,TODO: Expected answer 1
-Q02,TODO: Add answerable question 2 from sample PDFs,TODO.pdf,1,TODO: Expected answer 2
-Q03,TODO: Add answerable question 3 from sample PDFs,TODO.pdf,1,TODO: Expected answer 3
-Q04,TODO: Add answerable question 4 from sample PDFs,TODO.pdf,1,TODO: Expected answer 4
-Q05,TODO: Add answerable question 5 from sample PDFs,TODO.pdf,1,TODO: Expected answer 5
-Q06,TODO: Add answerable question 6 from sample PDFs,TODO.pdf,1,TODO: Expected answer 6
-Q07,TODO: Add answerable question 7 from sample PDFs,TODO.pdf,1,TODO: Expected answer 7
-Q08,TODO: Add answerable question 8 from sample PDFs,TODO.pdf,1,TODO: Expected answer 8
-Q09,TODO: Add answerable question 9 from sample PDFs,TODO.pdf,1,TODO: Expected answer 9
-Q10,TODO: Add answerable question 10 from sample PDFs,TODO.pdf,1,TODO: Expected answer 10
-Q11,TODO: Add answerable question 11 from sample PDFs,TODO.pdf,1,TODO: Expected answer 11
-Q12,TODO: Add answerable question 12 from sample PDFs,TODO.pdf,1,TODO: Expected answer 12
-Q13,TODO: Add answerable question 13 from sample PDFs,TODO.pdf,1,TODO: Expected answer 13
-Q14,TODO: Add answerable question 14 from sample PDFs,TODO.pdf,1,TODO: Expected answer 14
-Q15,TODO: Add answerable question 15 from sample PDFs,TODO.pdf,1,TODO: Expected answer 15
-Q16,TODO: Add unanswerable question 16 (not in PDFs),,,I don't know
-Q17,TODO: Add unanswerable question 17 (not in PDFs),,,I don't know
-Q18,TODO: Add unanswerable question 18 (not in PDFs),,,I don't know
-Q19,TODO: Add unanswerable question 19 (not in PDFs),,,I don't know
-Q20,TODO: Add unanswerable question 20 (not in PDFs),,,I don't know
+Q01,What are the three tables in the practice schema?,SQL_Joins_Aggregate_Placement_Practice.pdf,1,"Departments, Employees, and Projects"
+Q02,Why are manager rows inserted first into the Employees table?,SQL_Joins_Aggregate_Placement_Practice.pdf,1,So the self-referencing manager_id foreign key is valid
+Q03,Which departments are inserted into the Departments table?,SQL_Joins_Aggregate_Placement_Practice.pdf,1,"IT, HR, Finance, Sales, and Marketing"
+Q04,Which project names are inserted into the Projects table?,SQL_Joins_Aggregate_Placement_Practice.pdf,1,"AI Project, Recruitment, Budget System, and CRM System"
+Q05,Why does Q1 use LEFT JOIN to count employees in each department?,SQL_Joins_Aggregate_Placement_Practice.pdf,2,So departments with zero employees also appear with COUNT returning zero
+Q06,Why does Q4 use HAVING instead of WHERE for departments with more than 2 employees?,SQL_Joins_Aggregate_Placement_Practice.pdf,2,Because the condition is applied after grouping
+Q07,Which aggregate function finds the highest salary in each department in Q3?,SQL_Joins_Aggregate_Placement_Practice.pdf,2,MAX(e.salary)
+Q08,In Q14 SELF JOIN what do the aliases e and m represent?,SQL_Joins_Aggregate_Placement_Practice.pdf,3,e represents the employee and m represents the manager
+Q09,How does Q9 find departments that have no employees?,SQL_Joins_Aggregate_Placement_Practice.pdf,3,LEFT JOIN Departments with Employees where e.employee_id IS NULL
+Q10,How does Q15 find employees earning more than their manager?,SQL_Joins_Aggregate_Placement_Practice.pdf,3,Self join Employees on e.manager_id = m.employee_id with WHERE e.salary > m.salary
+Q11,Why does Q18 use e1.employee_id < e2.employee_id when pairing employees?,SQL_Joins_Aggregate_Placement_Practice.pdf,4,To prevent self-pairs and duplicate reversed pairs
+Q12,Which master query pattern finds missing matches between two tables?,SQL_Joins_Aggregate_Placement_Practice.pdf,4,LEFT JOIN + IS NULL
+Q13,In Q20 what total salary threshold is used to filter departments?,SQL_Joins_Aggregate_Placement_Practice.pdf,4,Above 200000
+Q14,What is the difference between WHERE and HAVING according to the quick reminders?,SQL_Joins_Aggregate_Placement_Practice.pdf,5,WHERE filters rows before grouping and HAVING filters groups after aggregation
+Q15,What does COUNT(child_id) return for an unmatched LEFT JOIN row?,SQL_Joins_Aggregate_Placement_Practice.pdf,5,0
+Q16,What is the default port number for PostgreSQL in production?,,,I don't know
+Q17,How do you configure Kubernetes HorizontalPodAutoscaler for MySQL?,,,I don't know
+Q18,What is the annual bonus percentage for Marketing interns at this company?,,,I don't know
+Q19,Which Python web framework is recommended in this SQL placement guide?,,,I don't know
+Q20,What is the CEO's mobile phone number?,,,I don't know

@@ -336,6 +336,9 @@ def run_evaluation(
     eval_top_k = 5
 
     extracted_docs = [extract_pages(pdf, pdf.name) for pdf in pdf_paths]
+    question_texts = [q["question"] for q in questions]
+    question_vecs = embedder(question_texts) if question_texts else []
+    q_vec_map = dict(zip(question_texts, question_vecs, strict=False))
     detailed_rows: list[dict[str, Any]] = []
     summary_rows: list[dict[str, Any]] = []
 
@@ -365,7 +368,7 @@ def run_evaluation(
                 hits = retrieve(
                     q["question"],
                     k=eval_top_k,
-                    embed_fn=embedder,
+                    embed_fn=lambda texts, _m=q_vec_map: [_m[t] for t in texts],
                     persist_dir=tmp_chroma,
                     collection_name=collection_name,
                 )
