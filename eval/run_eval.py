@@ -29,7 +29,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.answer import ask, build_context
+from app.answer import _call_gemini_generate, _resolve_llm_provider, ask, build_context
 from app.config import get_settings
 from app.embeddings import embed_texts
 from app.ingest import chunk_pages, extract_pages
@@ -198,14 +198,8 @@ def judge_faithfulness(
     *,
     client: Any | None = None,
 ) -> str:
-    """Ask Claude whether every claim in answer is supported by cited sources ('yes'/'no')."""
+    """Ask the configured LLM whether every claim in answer is supported by cited sources."""
     settings = get_settings()
-    if client is None and not settings.anthropic_api_key:
-        raise ValueError("ANTHROPIC_API_KEY must be set when running --judge.")
-
-    anthropic_client = (
-        client if client is not None else Anthropic(api_key=settings.anthropic_api_key)
-    )
     sources_text = build_context(citations)
     prompt = (
         "Check if every factual claim in the Answer is fully supported by the Sources.\n"
@@ -213,6 +207,26 @@ def judge_faithfulness(
         f"Question: {question}\n\n"
         f"Sources:\n{sources_text}\n\n"
         f"Answer: {answer}"
+    )
+    provider = _resolve_llm_provider(settings.model_name, settings.llm_provider)
+    if client is None and provider == "gemini":
+        if not settings.gemini_api_key:
+            raise ValueError("GEMINI_API_KEY must be set when running --judge with Gemini.")
+        text, _, _ = _call_gemini_generate(
+            model_name=settings.model_name,
+            max_tokens=10,
+            system_prompt="You are a strict citation verification judge.",
+            user_prompt=prompt,
+            api_key=settings.gemini_api_key,
+            base_url=settings.gemini_base_url,
+        )
+        return "yes" if text.strip().lower().startswith("yes") else "no"
+
+    if client is None and not settings.anthropic_api_key:
+        raise ValueError("ANTHROPIC_API_KEY must be set when running --judge.")
+
+    anthropic_client = (
+        client if client is not None else Anthropic(api_key=settings.anthropic_api_key)
     )
     response = anthropic_client.messages.create(
         model=settings.model_name,

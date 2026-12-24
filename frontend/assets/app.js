@@ -979,6 +979,7 @@
           row.remove();
           uploadSingleFile(file);
         });
+        await reloadAll();
       }
     }
 

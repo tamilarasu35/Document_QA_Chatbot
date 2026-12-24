@@ -27,10 +27,15 @@ class Settings:
 
     anthropic_api_key: str
     openai_api_key: str
+    gemini_api_key: str
+    llm_provider: str
     model_name: str
+    gemini_model_name: str
+    gemini_base_url: str
     max_tokens: int
     embedding_provider: str
     embedding_model: str
+    gemini_embedding_model: str
     local_embedding_model: str
     embedding_batch_size: int
     embedding_max_retries: int
@@ -64,10 +69,18 @@ def get_settings() -> Settings:
     return Settings(
         anthropic_api_key=_get_str("ANTHROPIC_API_KEY", ""),
         openai_api_key=_get_str("OPENAI_API_KEY", ""),
+        gemini_api_key=_get_str("GEMINI_API_KEY", ""),
+        llm_provider=_get_str("LLM_PROVIDER", "anthropic"),
         model_name=_get_str("MODEL_NAME", "claude-sonnet-4-20250514"),
+        gemini_model_name=_get_str("GEMINI_MODEL_NAME", "gemini-3.5-flash-lite"),
+        gemini_base_url=_get_str(
+            "GEMINI_BASE_URL",
+            "https://generativelanguage.googleapis.com/v1beta",
+        ),
         max_tokens=_get_int("MAX_TOKENS", 800),
         embedding_provider=_get_str("EMBEDDING_PROVIDER", "openai"),
         embedding_model=_get_str("EMBEDDING_MODEL", "text-embedding-3-small"),
+        gemini_embedding_model=_get_str("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001"),
         local_embedding_model=_get_str("LOCAL_EMBEDDING_MODEL", "all-MiniLM-L6-v2"),
         embedding_batch_size=_get_int("EMBEDDING_BATCH_SIZE", 100),
         embedding_max_retries=_get_int("EMBEDDING_MAX_RETRIES", 3),

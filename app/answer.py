@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import httpx
 from anthropic import Anthropic
 
 from app.config import get_settings
@@ -63,6 +64,57 @@ def _compute_cost_usd(
     ) / 1_000_000.0
 
 
+def _resolve_llm_provider(model_name: str, configured_provider: str) -> str:
+    """Resolve whether to route generation to Gemini or Anthropic."""
+    lowered_model = model_name.strip().lower()
+    if lowered_model.startswith("gemini"):
+        return "gemini"
+    if lowered_model.startswith("claude") and configured_provider.strip().lower() != "gemini":
+        return "anthropic"
+    return configured_provider.strip().lower() or "anthropic"
+
+
+def _call_gemini_generate(
+    *,
+    model_name: str,
+    max_tokens: int,
+    system_prompt: str,
+    user_prompt: str,
+    api_key: str,
+    base_url: str,
+    client: Any | None = None,
+) -> tuple[str, int, int]:
+    """Call Gemini generateContent REST API and return (text, input_tokens, output_tokens)."""
+    normalized_model = model_name.removeprefix("models/")
+    url = f"{base_url.rstrip('/')}/models/{normalized_model}:generateContent"
+    payload = {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": {"maxOutputTokens": max_tokens},
+    }
+    if client is not None:
+        response = client.post(url, params={"key": api_key}, json=payload)
+    else:
+        with httpx.Client(timeout=60.0) as http_client:
+            response = http_client.post(url, params={"key": api_key}, json=payload)
+    response.raise_for_status()
+    data = response.json()
+
+    candidates = data.get("candidates") or []
+    parts: list[str] = []
+    if candidates:
+        content = candidates[0].get("content") or {}
+        for part in content.get("parts") or []:
+            text = part.get("text")
+            if isinstance(text, str):
+                parts.append(text)
+
+    usage = data.get("usageMetadata") or {}
+    input_tokens = int(usage.get("promptTokenCount", 0) or 0)
+    output_tokens = int(usage.get("candidatesTokenCount", 0) or 0)
+    return "".join(parts).strip(), input_tokens, output_tokens
+
+
 def ask(
     question: str,
     file_name: str | None = None,
@@ -111,30 +163,51 @@ def ask(
             "cost_usd": 0.0,
         }
 
-    if client is None and not settings.anthropic_api_key:
-        raise ValueError("ANTHROPIC_API_KEY must be set before calling Claude.")
-
-    anthropic_client = (
-        client if client is not None else Anthropic(api_key=settings.anthropic_api_key)
-    )
     context = build_context(hits)
     resolved_model = settings.model_name if model_name is None else model_name
-    message = anthropic_client.messages.create(
-        model=resolved_model,
-        max_tokens=settings.max_tokens,
-        system=SYSTEM_PROMPT,
-        messages=[
-            {
-                "role": "user",
-                "content": f"Sources:\n{context}\n\nQuestion: {question}",
-            }
-        ],
-    )
+    user_prompt = f"Sources:\n{context}\n\nQuestion: {question}"
 
-    raw_answer = _extract_response_text(message)
-    usage = getattr(message, "usage", None)
-    input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
-    output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+    if client is not None and hasattr(client, "messages"):
+        provider = "anthropic"
+    elif client is not None and hasattr(client, "post"):
+        provider = "gemini"
+    else:
+        provider = _resolve_llm_provider(resolved_model, settings.llm_provider)
+
+    if provider == "gemini":
+        if client is None and not settings.gemini_api_key:
+            raise ValueError("GEMINI_API_KEY must be set before calling Gemini.")
+        gemini_model = (
+            settings.gemini_model_name
+            if resolved_model.lower().startswith("claude")
+            else resolved_model
+        )
+        raw_answer, input_tokens, output_tokens = _call_gemini_generate(
+            model_name=gemini_model,
+            max_tokens=settings.max_tokens,
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            api_key=settings.gemini_api_key,
+            base_url=settings.gemini_base_url,
+            client=client,
+        )
+    else:
+        if client is None and not settings.anthropic_api_key:
+            raise ValueError("ANTHROPIC_API_KEY must be set before calling Claude.")
+        anthropic_client = (
+            client if client is not None else Anthropic(api_key=settings.anthropic_api_key)
+        )
+        message = anthropic_client.messages.create(
+            model=resolved_model,
+            max_tokens=settings.max_tokens,
+            system=SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": user_prompt}],
+        )
+        raw_answer = _extract_response_text(message)
+        usage = getattr(message, "usage", None)
+        input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
+        output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+
     cost_usd = _compute_cost_usd(
         input_tokens,
         output_tokens,

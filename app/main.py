@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import httpx
 import pandas as pd
 from anthropic import APIError as AnthropicAPIError
 from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
@@ -39,6 +40,8 @@ logger = logging.getLogger(__name__)
 _runtime_overrides: dict[str, Any] = {}
 
 _AVAILABLE_MODELS: list[dict[str, str]] = [
+    {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash Lite"},
+    {"id": "gemini-3-flash-preview", "label": "Gemini 3 Flash Preview"},
     {"id": "claude-sonnet-4-20250514", "label": "Claude Sonnet 4"},
     {"id": "claude-3-7-sonnet-latest", "label": "Claude 3.7 Sonnet"},
     {"id": "claude-3-5-sonnet-latest", "label": "Claude 3.5 Sonnet"},
@@ -495,7 +498,7 @@ def ask_question(body: AskRequest) -> dict[str, Any]:
             score_threshold=resolved_threshold,
             model_name=resolved_model,
         )
-    except (ValueError, AnthropicAPIError, OpenAIAPIError) as exc:
+    except (ValueError, AnthropicAPIError, OpenAIAPIError, httpx.HTTPError) as exc:
         logger.warning("Upstream LLM/embedding configuration or API failure: %s", exc)
         raise HTTPException(
             status_code=503,
@@ -707,7 +710,7 @@ def trigger_evaluation(
         detailed_df, summary_df = run_evaluation(use_judge=use_judge)
     except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except (AnthropicAPIError, OpenAIAPIError) as exc:
+    except (AnthropicAPIError, OpenAIAPIError, httpx.HTTPError) as exc:
         logger.warning("Upstream API error during evaluation: %s", exc)
         raise HTTPException(
             status_code=503,

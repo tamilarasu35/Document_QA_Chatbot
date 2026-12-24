@@ -3,6 +3,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from app.answer import SYSTEM_PROMPT, ask, build_context
@@ -217,3 +218,46 @@ def test_cost_and_latency_fields_populated(
     assert result["cost_usd"] == pytest.approx(4.5)
     assert isinstance(result["latency_ms"], int)
     assert result["latency_ms"] >= 0
+
+
+def test_gemini_provider_generates_cited_answer_with_mock_http(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ask() supports Gemini generateContent REST responses and parses citations/tokens."""
+    monkeypatch.setattr("app.config.load_dotenv", lambda **kwargs: False)
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("MODEL_NAME", "gemini-2.5-flash")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+
+    hits = _sample_hits([0.91, 0.72])
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert "gemini-2.5-flash:generateContent" in str(request.url)
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [{"text": "Employees get 20 days of leave [S1]."}]
+                        }
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 300,
+                    "candidatesTokenCount": 25,
+                },
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as mock_http:
+        result = ask(
+            "How many days of leave?",
+            retrieve_fn=lambda q, k, file_name=None: hits,
+            client=mock_http,
+        )
+
+    assert result["refused"] is False
+    assert result["citations"] == [hits[0]]
+    assert result["input_tokens"] == 300
+    assert result["output_tokens"] == 25

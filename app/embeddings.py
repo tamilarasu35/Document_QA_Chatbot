@@ -5,6 +5,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+import httpx
 from openai import OpenAI, OpenAIError
 
 from app.config import get_settings
@@ -23,7 +24,7 @@ def _embed_batch_with_retry(
     for attempt in range(max_retries):
         try:
             return embed_batch_fn(batch)
-        except (OpenAIError, OSError, RuntimeError, ValueError) as exc:
+        except (httpx.HTTPError, OpenAIError, OSError, RuntimeError, ValueError) as exc:
             last_exc = exc
             if attempt == max_retries - 1:
                 break
@@ -41,10 +42,13 @@ def _embed_batch_with_retry(
     raise last_exc
 
 
-def _resolve_local_model_name(embedding_model: str, local_default: str) -> str:
-    """Use local default when EMBEDDING_MODEL still holds the OpenAI default."""
+def _resolve_model_for_provider(
+    embedding_model: str,
+    provider_default: str,
+) -> str:
+    """Use provider default when EMBEDDING_MODEL still holds the OpenAI default."""
     if not embedding_model or embedding_model == "text-embedding-3-small":
-        return local_default
+        return provider_default
     return embedding_model
 
 
@@ -76,8 +80,47 @@ def embed_texts(
             return [list(item.embedding) for item in response.data]
 
         embed_batch_fn = _call_openai
+    elif provider == "gemini":
+        if client is None and not settings.gemini_api_key:
+            raise ValueError("GEMINI_API_KEY must be set when EMBEDDING_PROVIDER=gemini.")
+        model_name = _resolve_model_for_provider(
+            settings.embedding_model,
+            settings.gemini_embedding_model,
+        )
+        normalized_model = model_name.removeprefix("models/")
+        base_url = settings.gemini_base_url.rstrip("/")
+
+        def _call_gemini(batch: list[str]) -> list[list[float]]:
+            url = f"{base_url}/models/{normalized_model}:batchEmbedContents"
+            payload = {
+                "requests": [
+                    {
+                        "model": f"models/{normalized_model}",
+                        "content": {"parts": [{"text": text}]},
+                    }
+                    for text in batch
+                ]
+            }
+            if client is not None:
+                response = client.post(
+                    url,
+                    params={"key": settings.gemini_api_key},
+                    json=payload,
+                )
+            else:
+                with httpx.Client(timeout=60.0) as http_client:
+                    response = http_client.post(
+                        url,
+                        params={"key": settings.gemini_api_key},
+                        json=payload,
+                    )
+            response.raise_for_status()
+            data = response.json()
+            return [list(map(float, item["values"])) for item in data["embeddings"]]
+
+        embed_batch_fn = _call_gemini
     elif provider == "local":
-        model_name = _resolve_local_model_name(
+        model_name = _resolve_model_for_provider(
             settings.embedding_model,
             settings.local_embedding_model,
         )

@@ -3,6 +3,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pymupdf
 import pytest
 from sqlalchemy import func, inspect, select
@@ -243,3 +244,34 @@ def test_embed_texts_batches_and_retries_with_mock_client(
     # First batch of 100 failed once then succeeded (100, 100), second batch of 5 succeeded (5)
     assert calls == [100, 100, 5]
     assert sleeps == [1.0]
+
+
+def test_embed_texts_gemini_provider_batches_with_mock_http(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """embed_texts supports EMBEDDING_PROVIDER=gemini with batchEmbedContents."""
+    monkeypatch.setattr("app.config.load_dotenv", lambda **kwargs: False)
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "gemini")
+    monkeypatch.setenv("EMBEDDING_MODEL", "gemini-embedding-001")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+
+    seen_urls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                "embeddings": [
+                    {"values": [0.1, 0.2, 0.3]},
+                    {"values": [0.4, 0.5, 0.6]},
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as mock_http:
+        vectors = embed_texts(["hello", "world"], client=mock_http)
+
+    assert len(vectors) == 2
+    assert vectors[0] == [0.1, 0.2, 0.3]
+    assert "gemini-embedding-001:batchEmbedContents" in seen_urls[0]
