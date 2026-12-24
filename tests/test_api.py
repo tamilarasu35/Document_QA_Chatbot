@@ -4,10 +4,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import anthropic
-from fastapi.testclient import TestClient
 import httpx
 import pymupdf
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
 from app.db import Document, QueryLog, Retrieval, get_session, init_db

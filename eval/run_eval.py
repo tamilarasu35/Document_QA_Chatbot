@@ -3,29 +3,38 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
-from datetime import datetime, timezone
-from pathlib import Path
 import sys
 import tempfile
-from typing import Any
 import uuid
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
-from anthropic import Anthropic
 import pandas as pd
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, create_engine
+from anthropic import Anthropic
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    create_engine,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.answer import ask, build_context  # noqa: E402
-from app.config import get_settings  # noqa: E402
-from app.embeddings import embed_texts  # noqa: E402
-from app.ingest import chunk_pages, extract_pages  # noqa: E402
-from app.retrieve import retrieve  # noqa: E402
-from app.vector_store import add_chunks  # noqa: E402
+from app.answer import ask, build_context
+from app.config import get_settings
+from app.embeddings import embed_texts
+from app.ingest import chunk_pages, extract_pages
+from app.retrieve import retrieve
+from app.vector_store import add_chunks
 
 
 class EvalBase(DeclarativeBase):
@@ -59,7 +68,7 @@ class EvalRun(EvalBase):
     avg_latency_ms: Mapped[float] = mapped_column(Float, nullable=False)
     avg_cost_usd: Mapped[float] = mapped_column(Float, nullable=False)
     run_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
 
 
@@ -318,7 +327,7 @@ def run_evaluation(
 
     for chunk_tokens in chunk_sizes:
         chunk_chars = chunk_tokens * settings.chars_per_token
-        overlap_chars = int(round(chunk_chars * settings.chunk_overlap_ratio))
+        overlap_chars = round(chunk_chars * settings.chunk_overlap_ratio)
         collection_name = f"eval_{chunk_tokens}"
 
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_chroma:

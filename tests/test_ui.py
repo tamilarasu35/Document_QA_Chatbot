@@ -1,7 +1,6 @@
 """Tests for Phase 6 Streamlit UI client helpers and AppTest smoke rendering."""
 
 import json
-from pathlib import Path
 
 import httpx
 import pytest
@@ -136,9 +135,11 @@ def test_ui_api_helper_raises_safe_error_on_http_failure() -> None:
     def _error_handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(400, json={"detail": "Uploaded file is not a valid PDF."})
 
-    with _mock_client(_error_handler) as client:
-        with pytest.raises(ApiClientError, match="Uploaded file is not a valid PDF."):
-            upload_pdf("http://localhost:8000", "bad.pdf", b"not-a-pdf", client=client)
+    with (
+        _mock_client(_error_handler) as client,
+        pytest.raises(ApiClientError, match="Uploaded file is not a valid PDF."),
+    ):
+        upload_pdf("http://localhost:8000", "bad.pdf", b"not-a-pdf", client=client)
 
 
 def test_format_status_chip() -> None:

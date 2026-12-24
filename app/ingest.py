@@ -1,18 +1,18 @@
 """PDF extraction, chunking, and ingestion pipeline."""
 
-from collections.abc import Callable
 import hashlib
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pymupdf
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
+from app import embeddings
 from app.config import get_settings
 from app.db import Chunk, Document, Page, delete_documents_by_file_name, get_session
-from app import embeddings
 from app.vector_store import add_chunks, delete_by_file_name
 
 logger = logging.getLogger(__name__)
@@ -156,6 +156,7 @@ def _document_to_dict(
     chunk_count: int = 0,
     *,
     duplicate: bool = False,
+    needs_ocr_all: bool = False,
 ) -> dict[str, Any]:
     """Serialize a Document ORM instance to a plain dictionary."""
     return {
@@ -169,6 +170,7 @@ def _document_to_dict(
         "error_message": doc.error_message,
         "uploaded_at": doc.uploaded_at.isoformat() if doc.uploaded_at else None,
         "duplicate": duplicate,
+        "needs_ocr_all": needs_ocr_all,
     }
 
 
@@ -192,25 +194,37 @@ def index_document(
     with get_session(database_url) as session:
         existing = session.scalar(select(Document).where(Document.sha256 == sha))
         if existing is not None:
-            existing_chunks = (
-                session.scalar(
-                    select(func.count(Chunk.chunk_id)).where(Chunk.doc_id == existing.doc_id)
+            if existing.status != "failed":
+                existing_chunks = (
+                    session.scalar(
+                        select(func.count(Chunk.chunk_id)).where(
+                            Chunk.doc_id == existing.doc_id
+                        )
+                    )
+                    or 0
                 )
-                or 0
-            )
-            return _document_to_dict(existing, chunk_count=existing_chunks, duplicate=True)
+                return _document_to_dict(existing, chunk_count=existing_chunks, duplicate=True)
 
-        size_kb = max(1, (size_bytes + 1023) // 1024) if size_bytes > 0 else 0
-        doc = Document(
-            file_name=file_name,
-            sha256=sha,
-            file_size_kb=size_kb,
-            page_count=0,
-            status="processing",
-        )
-        session.add(doc)
-        session.flush()
-        doc_id = doc.doc_id
+            session.execute(delete(Chunk).where(Chunk.doc_id == existing.doc_id))
+            session.execute(delete(Page).where(Page.doc_id == existing.doc_id))
+            existing.file_name = file_name
+            existing.status = "processing"
+            existing.error_message = None
+            existing.page_count = 0
+            session.flush()
+            doc_id = existing.doc_id
+        else:
+            size_kb = max(1, (size_bytes + 1023) // 1024) if size_bytes > 0 else 0
+            doc = Document(
+                file_name=file_name,
+                sha256=sha,
+                file_size_kb=size_kb,
+                page_count=0,
+                status="processing",
+            )
+            session.add(doc)
+            session.flush()
+            doc_id = doc.doc_id
 
     try:
         pages = extract_pages(file_path, file_name)
@@ -261,6 +275,16 @@ def index_document(
                 )
 
             db_doc.page_count = len(pages)
+            if pages and all(bool(p.get("needs_ocr")) for p in pages):
+                db_doc.status = "failed"
+                db_doc.error_message = (
+                    "No extractable text found (scanned PDF; OCR is required)."
+                )
+                session.flush()
+                return _document_to_dict(
+                    db_doc, chunk_count=0, duplicate=False, needs_ocr_all=True
+                )
+
             db_doc.status = "ready"
             db_doc.error_message = None
             session.flush()

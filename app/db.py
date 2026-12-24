@@ -1,11 +1,12 @@
 """SQLite database models and session management."""
 
+import threading
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-import uuid
 
 from sqlalchemy import (
     Boolean,
@@ -52,7 +53,7 @@ class Document(Base):
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="processing")
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     uploaded_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
 
     pages: Mapped[list["Page"]] = relationship(
@@ -118,7 +119,7 @@ class ChatSession(Base):
     )
     title: Mapped[str] = mapped_column(String(255), nullable=False, default="New chat")
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
 
     messages: Mapped[list["Message"]] = relationship(
@@ -143,7 +144,7 @@ class Message(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     feedback: Mapped[str] = mapped_column(String(10), nullable=False, default="none")
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
 
     session: Mapped[ChatSession] = relationship(back_populates="messages")
@@ -199,13 +200,21 @@ class Retrieval(Base):
     chunk: Mapped[Chunk] = relationship(back_populates="retrievals")
 
 
-def _enable_sqlite_foreign_keys(engine: Engine) -> None:
-    """Enable SQLite PRAGMA foreign_keys=ON for every database connection."""
+_ENGINE_LOCK = threading.Lock()
+_ENGINES: dict[str, Engine] = {}
+_INITIALIZED_URLS: set[str] = set()
+
+
+def _enable_sqlite_pragmas(engine: Engine, is_memory: bool) -> None:
+    """Enable SQLite foreign keys, busy timeout, and WAL journal mode."""
 
     @event.listens_for(engine, "connect")
     def _set_sqlite_pragma(dbapi_connection: Any, _connection_record: Any) -> None:
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA busy_timeout=30000")
+        if not is_memory:
+            cursor.execute("PRAGMA journal_mode=WAL")
         cursor.close()
 
 
@@ -219,19 +228,33 @@ def _ensure_sqlite_parent_dir(database_url: str) -> None:
 
 
 def get_engine(database_url: str | None = None) -> Engine:
-    """Create a SQLAlchemy Engine for the configured or provided database URL."""
+    """Return a cached SQLAlchemy Engine for the configured or provided database URL."""
     resolved_url = get_settings().database_url if database_url is None else database_url
-    _ensure_sqlite_parent_dir(resolved_url)
-    engine = create_engine(resolved_url, future=True)
-    if resolved_url.startswith("sqlite"):
-        _enable_sqlite_foreign_keys(engine)
-    return engine
+    with _ENGINE_LOCK:
+        engine = _ENGINES.get(resolved_url)
+        if engine is not None:
+            return engine
+        _ensure_sqlite_parent_dir(resolved_url)
+        is_sqlite = resolved_url.startswith("sqlite")
+        is_memory = resolved_url.endswith(":memory:")
+        connect_args = (
+            {"check_same_thread": False, "timeout": 30} if is_sqlite else {}
+        )
+        engine = create_engine(resolved_url, future=True, connect_args=connect_args)
+        if is_sqlite:
+            _enable_sqlite_pragmas(engine, is_memory)
+        _ENGINES[resolved_url] = engine
+        return engine
 
 
 def init_db(database_url: str | None = None) -> Engine:
-    """Initialize database tables and return the SQLAlchemy Engine."""
-    engine = get_engine(database_url)
-    Base.metadata.create_all(engine)
+    """Initialize database tables once per URL and return the SQLAlchemy Engine."""
+    resolved_url = get_settings().database_url if database_url is None else database_url
+    engine = get_engine(resolved_url)
+    with _ENGINE_LOCK:
+        if resolved_url not in _INITIALIZED_URLS:
+            Base.metadata.create_all(engine)
+            _INITIALIZED_URLS.add(resolved_url)
     return engine
 
 

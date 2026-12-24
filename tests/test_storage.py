@@ -7,7 +7,14 @@ import pymupdf
 import pytest
 from sqlalchemy import func, inspect, select
 
-from app.db import Chunk, Document, Page, delete_documents_by_file_name, get_session, init_db
+from app.db import (
+    Chunk,
+    Document,
+    Page,
+    delete_documents_by_file_name,
+    get_session,
+    init_db,
+)
 from app.embeddings import embed_texts
 from app.ingest import delete_document, index_document
 from app.vector_store import add_chunks, delete_by_file_name, query

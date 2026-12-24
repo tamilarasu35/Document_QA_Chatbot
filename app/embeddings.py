@@ -1,11 +1,11 @@
 """Embedding model client and helper functions."""
 
-from collections.abc import Callable
 import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
-from openai import OpenAI
+from openai import OpenAI, OpenAIError
 
 from app.config import get_settings
 
@@ -23,7 +23,7 @@ def _embed_batch_with_retry(
     for attempt in range(max_retries):
         try:
             return embed_batch_fn(batch)
-        except Exception as exc:
+        except (OpenAIError, OSError, RuntimeError, ValueError) as exc:
             last_exc = exc
             if attempt == max_retries - 1:
                 break

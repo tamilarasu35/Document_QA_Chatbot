@@ -1,5 +1,6 @@
 """ChromaDB vector store client and operations."""
 
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -7,6 +8,8 @@ import chromadb
 from chromadb.api.models.Collection import Collection
 
 from app.config import get_settings
+
+_CHROMA_LOCK = threading.Lock()
 
 
 def get_collection(
@@ -41,20 +44,21 @@ def add_chunks(
             f"Mismatch between chunks ({len(chunks)}) and vectors ({len(vectors)})."
         )
 
-    collection = get_collection(persist_dir=persist_dir, collection_name=collection_name)
-    collection.upsert(
-        ids=[str(c["chunk_id"]) for c in chunks],
-        documents=[str(c["text"]) for c in chunks],
-        embeddings=vectors,
-        metadatas=[
-            {
-                "file_name": str(c["file_name"]),
-                "page_number": int(c["page_number"]),
-                "chunk_index": int(c.get("chunk_index", 0)),
-            }
-            for c in chunks
-        ],
-    )
+    with _CHROMA_LOCK:
+        collection = get_collection(persist_dir=persist_dir, collection_name=collection_name)
+        collection.upsert(
+            ids=[str(c["chunk_id"]) for c in chunks],
+            documents=[str(c["text"]) for c in chunks],
+            embeddings=vectors,
+            metadatas=[
+                {
+                    "file_name": str(c["file_name"]),
+                    "page_number": int(c["page_number"]),
+                    "chunk_index": int(c.get("chunk_index", 0)),
+                }
+                for c in chunks
+            ],
+        )
 
 
 def query(
@@ -66,20 +70,21 @@ def query(
     collection_name: str | None = None,
 ) -> list[dict[str, Any]]:
     """Query the top-k closest chunks for a vector, optionally filtered by file_name."""
-    collection = get_collection(persist_dir=persist_dir, collection_name=collection_name)
-    total = collection.count()
-    if total == 0 or k <= 0:
-        return []
+    with _CHROMA_LOCK:
+        collection = get_collection(persist_dir=persist_dir, collection_name=collection_name)
+        total = collection.count()
+        if total == 0 or k <= 0:
+            return []
 
-    n_results = min(k, total)
-    where_filter = {"file_name": file_name} if file_name else None
+        n_results = min(k, total)
+        where_filter = {"file_name": file_name} if file_name else None
 
-    result = collection.query(
-        query_embeddings=[vector],
-        n_results=n_results,
-        where=where_filter,
-        include=["documents", "metadatas", "distances"],
-    )
+        result = collection.query(
+            query_embeddings=[vector],
+            n_results=n_results,
+            where=where_filter,
+            include=["documents", "metadatas", "distances"],
+        )
 
     ids = (result.get("ids") or [[]])[0]
     documents = (result.get("documents") or [[]])[0]
@@ -107,10 +112,11 @@ def delete_by_file_name(
     collection_name: str | None = None,
 ) -> int:
     """Delete all vectors belonging to file_name from ChromaDB and return removed count."""
-    collection = get_collection(persist_dir=persist_dir, collection_name=collection_name)
-    existing = collection.get(where={"file_name": file_name}, include=[])
-    existing_ids = existing.get("ids") or []
-    if not existing_ids:
-        return 0
-    collection.delete(where={"file_name": file_name})
-    return len(existing_ids)
+    with _CHROMA_LOCK:
+        collection = get_collection(persist_dir=persist_dir, collection_name=collection_name)
+        existing = collection.get(where={"file_name": file_name}, include=[])
+        existing_ids = existing.get("ids") or []
+        if not existing_ids:
+            return 0
+        collection.delete(where={"file_name": file_name})
+        return len(existing_ids)

@@ -1,20 +1,21 @@
 """FastAPI application entry point for DocQA."""
 
+import logging
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-import logging
 from pathlib import Path
-from typing import Any, Literal
-import uuid
+from typing import Annotated, Any, Literal
 
+import pandas as pd
 from anthropic import APIError as AnthropicAPIError
 from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from openai import APIError as OpenAIAPIError
-import pandas as pd
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.answer import ask
 from app.config import get_settings
@@ -29,7 +30,7 @@ from app.db import (
     get_session,
     init_db,
 )
-from app.ingest import PdfValidationError, index_document
+from app.ingest import CorruptPdfError, PdfValidationError, file_sha256, index_document
 from app.vector_store import delete_by_file_name, get_collection
 from eval.run_eval import run_evaluation
 
@@ -190,7 +191,7 @@ def health() -> dict[str, str]:
 
 
 @app.post("/documents")
-async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
+def upload_document(file: Annotated[UploadFile, File()]) -> dict[str, Any]:
     """Upload, validate, and index a PDF document."""
     settings = get_settings()
     upload_dir = Path(settings.upload_dir)
@@ -205,10 +206,10 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
         chunk_size_chars = (
             int(_runtime_overrides["chunk_size_tokens"]) * settings.chars_per_token
         )
-        chunk_overlap_chars = int(round(chunk_size_chars * settings.chunk_overlap_ratio))
+        chunk_overlap_chars = round(chunk_size_chars * settings.chunk_overlap_ratio)
 
     try:
-        content = await file.read()
+        content = file.file.read()
         temp_path.write_bytes(content)
         result = index_document(
             temp_path,
@@ -216,11 +217,32 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
             chunk_size=chunk_size_chars,
             chunk_overlap=chunk_overlap_chars,
         )
+    except CorruptPdfError as exc:
+        try:
+            sha = file_sha256(temp_path)
+            size_kb = max(1, (len(content) + 1023) // 1024) if content else 0
+            with get_session() as session:
+                existing = session.scalar(select(Document).where(Document.sha256 == sha))
+                if existing is None:
+                    session.add(
+                        Document(
+                            file_name=original_name,
+                            sha256=sha,
+                            file_size_kb=size_kb,
+                            page_count=0,
+                            status="failed",
+                            error_message=str(exc),
+                        )
+                    )
+        except (OSError, SQLAlchemyError):
+            logger.debug("Could not persist failed corrupt PDF metadata for %s", original_name)
+        _safe_unlink(temp_path)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except PdfValidationError as exc:
         _safe_unlink(temp_path)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     finally:
-        await file.close()
+        file.file.close()
 
     if result.get("duplicate"):
         _safe_unlink(temp_path)
@@ -231,6 +253,14 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
             "status": result["status"],
             "duplicate": True,
         }
+
+    if result.get("needs_ocr_all"):
+        _safe_unlink(temp_path)
+        raise HTTPException(
+            status_code=400,
+            detail=result.get("error_message")
+            or "No extractable text found (scanned PDF; OCR is required).",
+        )
 
     if result.get("status") == "failed":
         _safe_unlink(temp_path)
@@ -335,7 +365,7 @@ def reindex_document(doc_id: str) -> dict[str, Any]:
         chunk_size_chars = (
             int(_runtime_overrides["chunk_size_tokens"]) * settings.chars_per_token
         )
-        chunk_overlap_chars = int(round(chunk_size_chars * settings.chunk_overlap_ratio))
+        chunk_overlap_chars = round(chunk_size_chars * settings.chunk_overlap_ratio)
 
     result = index_document(
         pdf_path,
@@ -391,7 +421,7 @@ def remove_document(doc_id: str) -> dict[str, Any]:
 
 @app.post("/sessions")
 def create_session(
-    body: SessionCreateRequest | None = Body(default=None),
+    body: Annotated[SessionCreateRequest | None, Body()] = None,
 ) -> dict[str, Any]:
     """Create a new chat session and return its session_id."""
     title = body.title.strip() if body and body.title.strip() else "New chat"
@@ -669,7 +699,7 @@ def get_evaluation_results() -> dict[str, Any]:
 
 @app.post("/evaluation/run")
 def trigger_evaluation(
-    body: EvalRunRequest | None = Body(default=None),
+    body: Annotated[EvalRunRequest | None, Body()] = None,
 ) -> dict[str, Any]:
     """Run the chunk-size evaluation suite and return summary and detailed results."""
     use_judge = bool(body.use_judge) if body is not None else False

@@ -4,8 +4,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from app.config import get_settings
 from app import embeddings
+from app.config import get_settings
 from app.vector_store import query as vector_query
 
 

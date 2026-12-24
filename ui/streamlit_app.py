@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -13,7 +13,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.config import get_settings  # noqa: E402
+from app.config import get_settings
 
 
 class ApiClientError(Exception):
@@ -26,8 +26,8 @@ def _extract_error_detail(response: httpx.Response) -> str:
         payload = response.json()
         if isinstance(payload, dict) and "detail" in payload:
             return str(payload["detail"])
-    except Exception:
-        pass
+    except (ValueError, KeyError, TypeError):
+        return f"Request failed with status {response.status_code}."
     return f"Request failed with status {response.status_code}."
 
 
@@ -300,7 +300,7 @@ def main() -> None:
         role = msg["role"]
         with st.chat_message(role):
             if role == "user":
-                left_col, right_col = st.columns([2, 3])
+                _left_col, right_col = st.columns([2, 3])
                 with right_col:
                     st.markdown(msg["content"])
             else:
