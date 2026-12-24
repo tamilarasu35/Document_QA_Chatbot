@@ -53,6 +53,8 @@ class Settings:
     chars_per_token: int
     chunk_overlap_ratio: float
     api_url: str
+    cors_origins: str
+    frontend_port: int
 
 
 def get_settings() -> Settings:
@@ -88,6 +90,11 @@ def get_settings() -> Settings:
         chars_per_token=_get_int("CHARS_PER_TOKEN", 4),
         chunk_overlap_ratio=_get_float("CHUNK_OVERLAP_RATIO", 0.15),
         api_url=_get_str("API_URL", "http://localhost:8000"),
+        cors_origins=_get_str(
+            "CORS_ORIGINS",
+            "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173",
+        ),
+        frontend_port=_get_int("FRONTEND_PORT", 3000),
     )
 
 

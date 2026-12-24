@@ -9,18 +9,40 @@ import uuid
 
 from anthropic import APIError as AnthropicAPIError
 from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 from openai import APIError as OpenAIAPIError
-from pydantic import BaseModel, field_validator
-from sqlalchemy import func, select
+import pandas as pd
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import delete, func, select
 
 from app.answer import ask
 from app.config import get_settings
-from app.db import ChatSession, Chunk, Document, Message, QueryLog, Retrieval, get_session, init_db
+from app.db import (
+    ChatSession,
+    Chunk,
+    Document,
+    Message,
+    Page,
+    QueryLog,
+    Retrieval,
+    get_session,
+    init_db,
+)
 from app.ingest import PdfValidationError, index_document
-from app.vector_store import delete_by_file_name
+from app.vector_store import delete_by_file_name, get_collection
+from eval.run_eval import run_evaluation
 
 logger = logging.getLogger(__name__)
+
+_runtime_overrides: dict[str, Any] = {}
+
+_AVAILABLE_MODELS: list[dict[str, str]] = [
+    {"id": "claude-sonnet-4-20250514", "label": "Claude Sonnet 4"},
+    {"id": "claude-3-7-sonnet-latest", "label": "Claude 3.7 Sonnet"},
+    {"id": "claude-3-5-sonnet-latest", "label": "Claude 3.5 Sonnet"},
+    {"id": "claude-3-5-haiku-latest", "label": "Claude 3.5 Haiku"},
+]
 
 
 def _safe_unlink(path: Path) -> None:
@@ -29,6 +51,44 @@ def _safe_unlink(path: Path) -> None:
         path.unlink(missing_ok=True)
     except OSError:
         logger.debug("Could not immediately remove temporary file %s", path)
+
+
+def _find_uploaded_file(upload_dir: Path, file_name: str) -> Path | None:
+    """Find the most recent uploaded PDF matching file_name in upload_dir."""
+    if not upload_dir.exists():
+        return None
+    suffix = f"_{file_name}"
+    matches = [
+        p for p in upload_dir.iterdir() if p.is_file() and p.name.endswith(suffix)
+    ]
+    if not matches:
+        return None
+    matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return matches[0]
+
+
+def _current_settings_payload() -> dict[str, Any]:
+    """Build current effective settings dictionary combining config defaults and runtime overrides."""
+    settings = get_settings()
+    default_chunk_tokens = max(1, settings.chunk_size // max(1, settings.chars_per_token))
+    model_name = str(_runtime_overrides.get("model_name", settings.model_name))
+    model_ids = {m["id"] for m in _AVAILABLE_MODELS}
+    models = list(_AVAILABLE_MODELS)
+    if model_name not in model_ids:
+        models.insert(0, {"id": model_name, "label": model_name})
+
+    return {
+        "top_k": int(_runtime_overrides.get("top_k", settings.top_k)),
+        "score_threshold": float(
+            _runtime_overrides.get("score_threshold", settings.score_threshold)
+        ),
+        "chunk_size_tokens": int(
+            _runtime_overrides.get("chunk_size_tokens", default_chunk_tokens)
+        ),
+        "model_name": model_name,
+        "show_metadata": bool(_runtime_overrides.get("show_metadata", True)),
+        "available_models": models,
+    }
 
 
 @asynccontextmanager
@@ -42,11 +102,30 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="DocQA API", version="0.1.0", lifespan=lifespan)
 
+_cors_origins = [
+    origin.strip()
+    for origin in get_settings().cors_origins.split(",")
+    if origin.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 
 class SessionCreateRequest(BaseModel):
     """Optional payload for creating a chat session."""
 
     title: str = "New chat"
+
+
+class SessionUpdateRequest(BaseModel):
+    """Payload for renaming a chat session."""
+
+    title: str = Field(..., min_length=1, max_length=200)
 
 
 class AskRequest(BaseModel):
@@ -55,6 +134,8 @@ class AskRequest(BaseModel):
     session_id: str
     question: str
     file_name: str | None = None
+    top_k: int | None = Field(default=None, ge=1, le=10)
+    score_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
 
     @field_validator("question")
     @classmethod
@@ -74,6 +155,22 @@ class FeedbackRequest(BaseModel):
     """Request body for setting message feedback."""
 
     feedback: Literal["up", "down", "none"]
+
+
+class SettingsUpdateRequest(BaseModel):
+    """Request body for updating runtime RAG settings."""
+
+    top_k: int | None = Field(default=None, ge=1, le=10)
+    score_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    chunk_size_tokens: Literal[300, 500, 800] | None = None
+    model_name: str | None = None
+    show_metadata: bool | None = None
+
+
+class EvalRunRequest(BaseModel):
+    """Optional request body for triggering evaluation."""
+
+    use_judge: bool = False
 
 
 @app.exception_handler(Exception)
@@ -102,10 +199,23 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
     original_name = Path(file.filename or "upload.pdf").name
     temp_path = upload_dir / f"{uuid.uuid4()}_{original_name}"
 
+    chunk_size_chars: int | None = None
+    chunk_overlap_chars: int | None = None
+    if "chunk_size_tokens" in _runtime_overrides:
+        chunk_size_chars = (
+            int(_runtime_overrides["chunk_size_tokens"]) * settings.chars_per_token
+        )
+        chunk_overlap_chars = int(round(chunk_size_chars * settings.chunk_overlap_ratio))
+
     try:
         content = await file.read()
         temp_path.write_bytes(content)
-        result = index_document(temp_path, original_name)
+        result = index_document(
+            temp_path,
+            original_name,
+            chunk_size=chunk_size_chars,
+            chunk_overlap=chunk_overlap_chars,
+        )
     except PdfValidationError as exc:
         _safe_unlink(temp_path)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -161,10 +271,91 @@ def list_documents() -> list[dict[str, Any]]:
                 "status": doc.status,
                 "page_count": doc.page_count,
                 "chunk_count": int(chunk_count or 0),
+                "error_message": doc.error_message,
                 "uploaded_at": doc.uploaded_at.isoformat() if doc.uploaded_at else None,
             }
             for doc, chunk_count in rows
         ]
+
+
+@app.get("/documents/{doc_id}/file")
+def download_document_file(doc_id: str) -> FileResponse:
+    """Serve the stored PDF file inline for page-level viewing."""
+    settings = get_settings()
+    with get_session() as session:
+        doc = session.get(Document, doc_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        file_name = doc.file_name
+
+    pdf_path = _find_uploaded_file(Path(settings.upload_dir), file_name)
+    if pdf_path is None:
+        raise HTTPException(status_code=404, detail="PDF file not found on disk.")
+
+    return FileResponse(
+        path=pdf_path,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{file_name}"'},
+    )
+
+
+@app.post("/documents/{doc_id}/reindex")
+def reindex_document(doc_id: str) -> dict[str, Any]:
+    """Re-index an existing stored PDF using current chunking settings."""
+    settings = get_settings()
+    with get_session() as session:
+        doc = session.get(Document, doc_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        file_name = doc.file_name
+
+    pdf_path = _find_uploaded_file(Path(settings.upload_dir), file_name)
+    if pdf_path is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Stored PDF file is not available for re-indexing.",
+        )
+
+    with get_session() as session:
+        existing_doc = session.get(Document, doc_id)
+        if existing_doc is not None:
+            other_with_same_name = session.scalar(
+                select(func.count(Document.doc_id)).where(
+                    Document.file_name == file_name,
+                    Document.doc_id != doc_id,
+                )
+            )
+            if not other_with_same_name:
+                delete_by_file_name(file_name)
+            session.delete(existing_doc)
+
+    chunk_size_chars: int | None = None
+    chunk_overlap_chars: int | None = None
+    if "chunk_size_tokens" in _runtime_overrides:
+        chunk_size_chars = (
+            int(_runtime_overrides["chunk_size_tokens"]) * settings.chars_per_token
+        )
+        chunk_overlap_chars = int(round(chunk_size_chars * settings.chunk_overlap_ratio))
+
+    result = index_document(
+        pdf_path,
+        file_name,
+        chunk_size=chunk_size_chars,
+        chunk_overlap=chunk_overlap_chars,
+    )
+    if result.get("status") == "failed":
+        raise HTTPException(
+            status_code=503,
+            detail="Re-indexing failed due to an upstream embedding or configuration error.",
+        )
+
+    return {
+        "doc_id": result["doc_id"],
+        "file_name": result["file_name"],
+        "page_count": result["page_count"],
+        "chunk_count": result["chunk_count"],
+        "status": result["status"],
+    }
 
 
 @app.delete("/documents/{doc_id}")
@@ -193,7 +384,7 @@ def remove_document(doc_id: str) -> dict[str, Any]:
         suffix = f"_{file_name}"
         for stored_file in upload_dir.iterdir():
             if stored_file.is_file() and stored_file.name.endswith(suffix):
-                stored_file.unlink(missing_ok=True)
+                _safe_unlink(stored_file)
 
     return {"deleted": True, "doc_id": doc_id}
 
@@ -215,10 +406,51 @@ def create_session(
         }
 
 
+@app.get("/sessions/{session_id}")
+def get_session_details(session_id: str) -> dict[str, Any]:
+    """Return metadata for a chat session."""
+    with get_session() as session:
+        chat_session = session.get(ChatSession, session_id)
+        if chat_session is None:
+            raise HTTPException(status_code=404, detail="Chat session not found.")
+        return {
+            "session_id": chat_session.session_id,
+            "title": chat_session.title,
+            "created_at": chat_session.created_at.isoformat(),
+        }
+
+
+@app.patch("/sessions/{session_id}")
+def rename_session(session_id: str, body: SessionUpdateRequest) -> dict[str, Any]:
+    """Rename a chat session title."""
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(status_code=422, detail="Session title must not be empty.")
+    with get_session() as session:
+        chat_session = session.get(ChatSession, session_id)
+        if chat_session is None:
+            raise HTTPException(status_code=404, detail="Chat session not found.")
+        chat_session.title = title
+        session.flush()
+        return {
+            "session_id": chat_session.session_id,
+            "title": chat_session.title,
+            "created_at": chat_session.created_at.isoformat(),
+        }
+
+
 @app.post("/ask")
 def ask_question(body: AskRequest) -> dict[str, Any]:
     """Persist a user question, run RAG with refusal/citations, and log the result."""
     settings = get_settings()
+    effective = _current_settings_payload()
+    resolved_top_k = body.top_k if body.top_k is not None else effective["top_k"]
+    resolved_threshold = (
+        body.score_threshold
+        if body.score_threshold is not None
+        else effective["score_threshold"]
+    )
+    resolved_model = effective["model_name"]
 
     with get_session() as session:
         chat_session = session.get(ChatSession, body.session_id)
@@ -226,7 +458,13 @@ def ask_question(body: AskRequest) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail="Chat session not found.")
 
     try:
-        result = ask(body.question, file_name=body.file_name)
+        result = ask(
+            body.question,
+            file_name=body.file_name,
+            k=resolved_top_k,
+            score_threshold=resolved_threshold,
+            model_name=resolved_model,
+        )
     except (ValueError, AnthropicAPIError, OpenAIAPIError) as exc:
         logger.warning("Upstream LLM/embedding configuration or API failure: %s", exc)
         raise HTTPException(
@@ -254,7 +492,7 @@ def ask_question(body: AskRequest) -> dict[str, Any]:
         query_log = QueryLog(
             message_id=assistant_message.message_id,
             question=body.question,
-            top_k=settings.top_k,
+            top_k=resolved_top_k,
             best_score=result["best_score"],
             refused=result["refused"],
             latency_ms=result["latency_ms"],
@@ -292,6 +530,8 @@ def ask_question(body: AskRequest) -> dict[str, Any]:
         message_id = assistant_message.message_id
 
     excerpt_limit = settings.source_excerpt_chars
+    input_tokens = int(result.get("input_tokens", 0))
+    output_tokens = int(result.get("output_tokens", 0))
     return {
         "message_id": message_id,
         "answer": result["answer"],
@@ -313,7 +553,11 @@ def ask_question(body: AskRequest) -> dict[str, Any]:
             }
             for idx, s in enumerate(result["sources"], start=1)
         ],
+        "best_score": result["best_score"],
         "latency_ms": result["latency_ms"],
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
         "cost_usd": result["cost_usd"],
     }
 
@@ -356,3 +600,92 @@ def get_session_messages(session_id: str) -> list[dict[str, Any]]:
             for msg in messages
         ]
 
+
+@app.get("/settings")
+def get_runtime_settings() -> dict[str, Any]:
+    """Return effective RAG and UI display settings."""
+    return _current_settings_payload()
+
+
+@app.put("/settings")
+def update_runtime_settings(body: SettingsUpdateRequest) -> dict[str, Any]:
+    """Update runtime RAG and UI display settings."""
+    updates = body.model_dump(exclude_none=True)
+    _runtime_overrides.update(updates)
+    return _current_settings_payload()
+
+
+@app.post("/data/clear")
+def clear_all_data() -> dict[str, bool]:
+    """Delete all documents, vectors, sessions, messages, logs, and uploaded PDFs."""
+    settings = get_settings()
+    collection = get_collection()
+    existing_ids = (collection.get(include=[]) or {}).get("ids") or []
+    if existing_ids:
+        collection.delete(ids=existing_ids)
+
+    with get_session() as session:
+        session.execute(delete(Retrieval))
+        session.execute(delete(QueryLog))
+        session.execute(delete(Message))
+        session.execute(delete(ChatSession))
+        session.execute(delete(Chunk))
+        session.execute(delete(Page))
+        session.execute(delete(Document))
+
+    upload_dir = Path(settings.upload_dir)
+    if upload_dir.exists():
+        for stored_file in upload_dir.iterdir():
+            if stored_file.is_file():
+                _safe_unlink(stored_file)
+
+    return {"cleared": True}
+
+
+@app.get("/evaluation")
+def get_evaluation_results() -> dict[str, Any]:
+    """Return the latest evaluation summary and per-question CSV results if present."""
+    settings = get_settings()
+    results_dir = Path(settings.eval_results_dir)
+    summary_path = results_dir / "results_summary.csv"
+    detailed_path = results_dir / "results_detailed.csv"
+
+    if not summary_path.is_file() or not detailed_path.is_file():
+        return {
+            "has_results": False,
+            "summary": [],
+            "detailed": [],
+            "message": "No evaluation results yet. Add sample PDFs to data/samples/ and update eval/questions.csv, then run evaluation.",
+        }
+
+    summary_df = pd.read_csv(summary_path).fillna("")
+    detailed_df = pd.read_csv(detailed_path).fillna("")
+    return {
+        "has_results": True,
+        "summary": summary_df.to_dict(orient="records"),
+        "detailed": detailed_df.to_dict(orient="records"),
+    }
+
+
+@app.post("/evaluation/run")
+def trigger_evaluation(
+    body: EvalRunRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    """Run the chunk-size evaluation suite and return summary and detailed results."""
+    use_judge = bool(body.use_judge) if body is not None else False
+    try:
+        detailed_df, summary_df = run_evaluation(use_judge=use_judge)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (AnthropicAPIError, OpenAIAPIError) as exc:
+        logger.warning("Upstream API error during evaluation: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Evaluation failed due to an upstream API or configuration error.",
+        ) from exc
+
+    return {
+        "has_results": True,
+        "summary": summary_df.fillna("").to_dict(orient="records"),
+        "detailed": detailed_df.fillna("").to_dict(orient="records"),
+    }

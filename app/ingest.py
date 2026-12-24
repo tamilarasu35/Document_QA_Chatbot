@@ -180,6 +180,8 @@ def index_document(
     database_url: str | None = None,
     chroma_dir: str | Path | None = None,
     collection_name: str | None = None,
+    chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
 ) -> dict[str, Any]:
     """Validate, deduplicate, extract, chunk, embed, and store a PDF in Chroma and SQLite."""
     file_path = Path(path)
@@ -212,7 +214,7 @@ def index_document(
 
     try:
         pages = extract_pages(file_path, file_name)
-        chunks = chunk_pages(pages)
+        chunks = chunk_pages(pages, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
         embedder = embeddings.embed_texts if embed_fn is None else embed_fn
         vectors = embedder([c["text"] for c in chunks]) if chunks else []
 

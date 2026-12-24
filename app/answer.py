@@ -69,6 +69,7 @@ def ask(
     *,
     k: int | None = None,
     score_threshold: float | None = None,
+    model_name: str | None = None,
     retrieve_fn: Callable[..., list[dict[str, Any]]] | None = None,
     client: Any | None = None,
     embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
@@ -117,8 +118,9 @@ def ask(
         client if client is not None else Anthropic(api_key=settings.anthropic_api_key)
     )
     context = build_context(hits)
+    resolved_model = settings.model_name if model_name is None else model_name
     message = anthropic_client.messages.create(
-        model=settings.model_name,
+        model=resolved_model,
         max_tokens=settings.max_tokens,
         system=SYSTEM_PROMPT,
         messages=[

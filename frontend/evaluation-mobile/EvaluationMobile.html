@@ -1,0 +1,196 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DocQA — Evaluation (Mobile)</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'navy': '#14183E',
+        'bright-blue': '#2F6BFF',
+        'primary': '#235BE6',
+        'on-primary': '#FFFFFF',
+        'primary-container': '#EBF1FF',
+        'on-primary-container': '#00297A',
+        'background': '#F5F7FB',
+        'on-background': '#14183E',
+        'surface': '#FFFFFF',
+        'on-surface': '#14183E',
+        'on-surface-variant': '#40446C',
+        'on-surface-muted': '#575B85',
+        'surface-container-low': '#F0F3FA',
+        'surface-container': '#E6EBF5',
+        'surface-container-high': '#DCE3F0',
+        'outline': '#CBD4E6',
+        'outline-variant': '#E2E8F4',
+        'success': '#1E8E4E',
+        'on-success': '#111111',
+        'success-container': '#E8F5EE',
+        'on-success-container': '#0F522B',
+        'warning': '#D98E04',
+        'on-warning': '#14183E',
+        'warning-container': '#FEF6E6',
+        'on-warning-container': '#7A4E00',
+        'error': '#C0392B',
+        'on-error': '#FFFFFF',
+        'error-container': '#FDECEC',
+        'on-error-container': '#7F1D1D',
+      },
+      borderRadius: {
+        'sm': '6px',
+        'DEFAULT': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        '2xl': '32px',
+        '3xl': '48px',
+      },
+      fontFamily: {
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"Spline Sans Mono"', 'monospace'],
+      },
+      fontSize: {
+        'headline-lg': ['28px', { lineHeight: '34px', letterSpacing: '-0.4px', fontWeight: '700' }],
+        'headline-md': ['22px', { lineHeight: '28px', letterSpacing: '-0.2px', fontWeight: '600' }],
+        'headline-sm': ['18px', { lineHeight: '24px', letterSpacing: '-0.1px', fontWeight: '600' }],
+        'title-md': ['16px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-sm': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.1px', fontWeight: '500' }],
+        'label-sm': ['12px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '600' }],
+        'mono-sm': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'surface-enter': '220ms',
+        'surface-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Spline+Sans+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body data-screen="evaluation" class="bg-background text-on-background font-body antialiased">
+  <div class="min-h-screen flex flex-col bg-background" data-stitch-vh="min-h-[884px]===min-h-screen">
+    <!-- Mobile Top Bar -->
+    <header class="sticky top-0 z-20 bg-surface border-b border-outline-variant px-md py-sm flex items-center justify-between gap-sm">
+      <div class="flex items-center gap-xs">
+        <button type="button" aria-label="Open navigation menu" onclick="toggleDrawer(true)" class="inline-flex items-center justify-center w-9 h-9 rounded text-navy hover:bg-surface-container-low">
+          <span class="material-symbols-outlined text-[22px]" aria-hidden="true">menu</span>
+        </button>
+        <h1 class="font-headline text-headline-sm text-navy" data-design-text-token="headline-sm">Evaluation</h1>
+      </div>
+      <button id="run-eval-btn" type="button" class="inline-flex items-center gap-xs px-md py-xs rounded bg-primary text-on-primary font-label text-label-md disabled:opacity-50">
+        <span class="material-symbols-outlined text-[16px]" aria-hidden="true">play_arrow</span>
+        <span>Run eval</span>
+      </button>
+    </header>
+
+    <main class="flex-1 p-md flex flex-col gap-lg">
+      <div id="eval-progress" hidden class="bg-surface rounded-md p-md border border-bright-blue/40 flex items-center gap-sm">
+        <span class="material-symbols-outlined text-[18px] text-primary animate-spin" aria-hidden="true">progress_activity</span>
+        <span class="font-title text-title-sm text-navy">Running evaluation...</span>
+      </div>
+
+      <!-- 2x2 Summary Cards -->
+      <section class="grid grid-cols-2 gap-md items-stretch">
+        <article class="bg-surface rounded-md p-md shadow-[0_2px_8px_rgba(20,24,62,0.06)] border border-outline-variant flex flex-col gap-xs">
+          <span class="font-label text-label-md text-on-surface-muted">Hit rate@5</span>
+          <p id="metric-hit-rate" class="font-headline text-headline-md text-navy tabular-nums">—</p>
+        </article>
+        <article class="bg-surface rounded-md p-md shadow-[0_2px_8px_rgba(20,24,62,0.06)] border border-outline-variant flex flex-col gap-xs">
+          <span class="font-label text-label-md text-on-surface-muted">Avg latency</span>
+          <p id="metric-latency" class="font-headline text-headline-md text-navy tabular-nums">—</p>
+        </article>
+        <article class="bg-surface rounded-md p-md shadow-[0_2px_8px_rgba(20,24,62,0.06)] border border-outline-variant flex flex-col gap-xs">
+          <span class="font-label text-label-md text-on-surface-muted">Avg cost</span>
+          <p id="metric-cost" class="font-headline text-headline-md text-navy tabular-nums">—</p>
+        </article>
+        <article class="bg-surface rounded-md p-md shadow-[0_2px_8px_rgba(20,24,62,0.06)] border border-outline-variant flex flex-col gap-xs">
+          <span class="font-label text-label-md text-on-surface-muted">Refusal rate</span>
+          <p id="metric-refusal" class="font-headline text-headline-md text-navy tabular-nums">—</p>
+        </article>
+      </section>
+
+      <!-- Chunk Size Comparison Chart -->
+      <section class="bg-surface rounded-md p-lg shadow-[0_2px_8px_rgba(20,24,62,0.06)] border border-outline-variant flex flex-col gap-md">
+        <h2 class="font-headline text-headline-sm text-navy">Chunk size comparison</h2>
+        <div id="chunk-chart" class="grid grid-cols-3 gap-md pt-sm items-end h-44 border-b border-outline-variant pb-sm"></div>
+      </section>
+
+      <!-- Test Questions List -->
+      <section class="bg-surface rounded-md shadow-[0_2px_8px_rgba(20,24,62,0.06)] border border-outline-variant overflow-hidden">
+        <div class="px-md py-sm border-b border-outline-variant flex items-center justify-between">
+          <h2 class="font-title text-title-sm text-navy">Test Set (20 Questions)</h2>
+          <span id="eval-summary-note" class="font-mono text-mono-sm text-on-surface-muted">—</span>
+        </div>
+        <div id="eval-mobile-list" class="divide-y divide-outline-variant"></div>
+      </section>
+    </main>
+
+    <!-- Hamburger Drawer -->
+    <div id="mobile-drawer" hidden class="fixed inset-0 z-40 flex">
+      <div class="fixed inset-0 bg-navy/40" onclick="toggleDrawer(false)"></div>
+      <aside class="relative w-[280px] max-w-[85vw] min-h-screen bg-surface p-lg flex flex-col justify-between z-10 shadow-xl" data-stitch-vh="min-h-[884px]===min-h-screen">
+        <div class="flex flex-col gap-lg">
+          <div class="flex items-center justify-between">
+            <span class="font-headline text-headline-sm text-navy">DocQA</span>
+            <button type="button" aria-label="Close navigation menu" onclick="toggleDrawer(false)" class="w-8 h-8 inline-flex items-center justify-center rounded text-on-surface-variant">
+              <span class="material-symbols-outlined text-[20px]" aria-hidden="true">close</span>
+            </button>
+          </div>
+          <a href="../chat-mobile/ChatMobile.html" class="w-full inline-flex items-center justify-center gap-sm px-lg py-sm rounded bg-primary text-on-primary font-label text-label-lg">New chat</a>
+          <nav aria-label="Mobile navigation" class="flex flex-col gap-xs">
+            <a href="../chat-mobile/ChatMobile.html" class="flex items-center gap-sm px-md py-sm rounded text-on-surface-variant font-label text-label-lg">Chat</a>
+            <a href="../documents-mobile/DocumentsMobile.html" class="flex items-center gap-sm px-md py-sm rounded text-on-surface-variant font-label text-label-lg">Documents</a>
+            <a href="../evaluation-mobile/EvaluationMobile.html" aria-current="page" class="flex items-center gap-sm px-md py-sm rounded bg-primary-container text-on-primary-container font-label text-label-lg">Evaluation</a>
+          </nav>
+        </div>
+        <a href="../settings-mobile/SettingsMobile.html" class="flex items-center gap-sm px-md py-sm rounded text-on-surface-variant font-label text-label-lg border-t border-outline-variant pt-md">Settings</a>
+      </aside>
+    </div>
+  </div>
+
+  <div id="toast" hidden role="status" aria-live="polite" class="fixed bottom-6 right-4 z-50 flex items-center gap-sm bg-navy text-on-primary px-md py-sm rounded-md shadow-lg">
+    <span class="material-symbols-outlined text-[18px] text-success-container" aria-hidden="true">check_circle</span>
+    <span id="toast-msg" class="font-label text-label-md">Notification</span>
+  </div>
+
+  <script src="../assets/api.js"></script>
+  <script src="../assets/app.js"></script>
+</body></html>

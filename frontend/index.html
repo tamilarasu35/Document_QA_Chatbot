@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DocQA — Loading</title>
+  <script>
+    (function () {
+      const target = window.innerWidth < 768
+        ? "./chat-mobile/ChatMobile.html"
+        : "./chat-desktop/ChatDesktop.html";
+      window.location.replace(target + window.location.search);
+    })();
+  </script>
+</head>
+<body>
+  <p>Redirecting to <a href="./chat-desktop/ChatDesktop.html">DocQA Chat</a>...</p>
+</body>
+</html>

@@ -1,0 +1,256 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DocQA — Evaluation (Desktop)</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'navy': '#14183E',
+        'bright-blue': '#2F6BFF',
+        'primary': '#235BE6',
+        'on-primary': '#FFFFFF',
+        'primary-container': '#EBF1FF',
+        'on-primary-container': '#00297A',
+        'background': '#F5F7FB',
+        'on-background': '#14183E',
+        'surface': '#FFFFFF',
+        'on-surface': '#14183E',
+        'on-surface-variant': '#40446C',
+        'on-surface-muted': '#575B85',
+        'surface-container-low': '#F0F3FA',
+        'surface-container': '#E6EBF5',
+        'surface-container-high': '#DCE3F0',
+        'outline': '#CBD4E6',
+        'outline-variant': '#E2E8F4',
+        'success': '#1E8E4E',
+        'on-success': '#111111',
+        'success-container': '#E8F5EE',
+        'on-success-container': '#0F522B',
+        'warning': '#D98E04',
+        'on-warning': '#14183E',
+        'warning-container': '#FEF6E6',
+        'on-warning-container': '#7A4E00',
+        'error': '#C0392B',
+        'on-error': '#FFFFFF',
+        'error-container': '#FDECEC',
+        'on-error-container': '#7F1D1D',
+      },
+      borderRadius: {
+        'sm': '6px',
+        'DEFAULT': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        '2xl': '32px',
+        '3xl': '48px',
+      },
+      fontFamily: {
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"Spline Sans Mono"', 'monospace'],
+      },
+      fontSize: {
+        'headline-lg': ['28px', { lineHeight: '34px', letterSpacing: '-0.4px', fontWeight: '700' }],
+        'headline-md': ['22px', { lineHeight: '28px', letterSpacing: '-0.2px', fontWeight: '600' }],
+        'headline-sm': ['18px', { lineHeight: '24px', letterSpacing: '-0.1px', fontWeight: '600' }],
+        'title-md': ['16px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-sm': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.1px', fontWeight: '500' }],
+        'label-sm': ['12px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '600' }],
+        'mono-sm': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'surface-enter': '220ms',
+        'surface-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Spline+Sans+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body data-screen="evaluation" class="bg-background text-on-background font-body antialiased">
+  <div class="min-h-screen flex bg-background" data-stitch-vh="min-h-[1024px]===min-h-screen">
+    <!-- Left Sidebar (280px) -->
+    <aside class="hidden md:flex w-[280px] shrink-0 min-h-screen bg-surface border-r border-outline-variant flex-col justify-between p-lg" data-stitch-vh="min-h-[1024px]===min-h-screen">
+      <div class="flex flex-col gap-lg">
+        <div class="flex items-center justify-between px-xs">
+          <a href="../chat-desktop/ChatDesktop.html" class="flex items-center gap-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bright-blue rounded">
+            <div class="w-9 h-9 rounded bg-primary flex items-center justify-center text-on-primary shadow-sm">
+              <span class="material-symbols-outlined text-[20px]" aria-hidden="true">description</span>
+            </div>
+            <div>
+              <span class="font-headline text-headline-sm text-navy block leading-none" data-design-text-token="headline-sm">DocQA</span>
+              <span class="font-label text-label-md text-on-surface-muted" data-design-text-token="label-md">PDF Q&amp;A</span>
+            </div>
+          </a>
+        </div>
+
+        <a href="../chat-desktop/ChatDesktop.html" data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" class="w-full inline-flex items-center justify-center gap-sm px-lg py-sm rounded bg-primary text-on-primary shadow-sm hover:bg-navy focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bright-blue focus-visible:ring-offset-2 transition-colors duration-state-change">
+          <span class="material-symbols-outlined text-[18px]" aria-hidden="true">add</span>
+          <span class="font-label text-label-lg" data-design-text-token="label-lg">New chat</span>
+        </a>
+
+        <nav aria-label="Main navigation" class="flex flex-col gap-xs">
+          <a href="../chat-desktop/ChatDesktop.html" class="flex items-center gap-sm px-md py-sm rounded text-on-surface-variant hover:bg-surface-container-low hover:text-navy font-label text-label-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bright-blue transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">chat_bubble</span>
+            <span data-design-text-token="label-lg">Chat</span>
+          </a>
+          <a href="../documents-desktop/DocumentsDesktop.html" class="flex items-center gap-sm px-md py-sm rounded text-on-surface-variant hover:bg-surface-container-low hover:text-navy font-label text-label-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bright-blue transition-colors duration-state-change">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">folder_open</span>
+            <span data-design-text-token="label-lg">Documents</span>
+          </a>
+          <a href="../evaluation-desktop/EvaluationDesktop.html" aria-current="page" class="flex items-center gap-sm px-md py-sm rounded bg-primary-container text-on-primary-container font-label text-label-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bright-blue">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">analytics</span>
+            <span data-design-text-token="label-lg">Evaluation</span>
+          </a>
+        </nav>
+
+        <div class="pt-md border-t border-outline-variant flex flex-col gap-sm">
+          <div class="flex items-center justify-between px-xs">
+            <h2 class="font-title text-title-sm text-navy" data-design-text-token="title-sm">Documents</h2>
+            <span id="sidebar-doc-count" class="font-mono text-mono-sm text-on-surface-muted tabular-nums" data-design-text-token="mono-sm">0 files</span>
+          </div>
+          <ul id="sidebar-doc-list" class="flex flex-col gap-xs"></ul>
+        </div>
+      </div>
+
+      <div class="pt-md border-t border-outline-variant">
+        <a href="../settings-desktop/SettingsDesktop.html" class="flex items-center gap-sm px-md py-sm rounded text-on-surface-variant hover:bg-surface-container-low hover:text-navy font-label text-label-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bright-blue transition-colors duration-state-change">
+          <span class="material-symbols-outlined text-[18px]" aria-hidden="true">settings</span>
+          <span data-design-text-token="label-lg">Settings</span>
+        </a>
+      </div>
+    </aside>
+
+    <!-- Main Evaluation Workspace -->
+    <main class="flex-1 min-w-0 p-2xl flex flex-col gap-xl max-w-6xl mx-auto">
+      <header class="flex flex-wrap items-center justify-between gap-lg">
+        <div>
+          <h1 class="font-headline text-headline-lg text-navy" data-design-text-token="headline-lg">Evaluation</h1>
+          <p class="font-body text-body-lg text-on-surface-variant mt-xs" data-design-text-token="body-lg">
+            Benchmark retrieval accuracy, latency, cost, and refusal behavior across the 20-question test set.
+          </p>
+        </div>
+        <button id="run-eval-btn" data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="inline-flex items-center gap-sm px-lg py-sm rounded bg-primary text-on-primary shadow-sm hover:bg-navy focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bright-blue focus-visible:ring-offset-2 transition-colors duration-state-change disabled:opacity-50">
+          <span class="material-symbols-outlined text-[18px]" aria-hidden="true">play_arrow</span>
+          <span class="font-label text-label-lg" data-design-text-token="label-lg">Run evaluation</span>
+        </button>
+      </header>
+
+      <!-- Progress Banner (shown when running) -->
+      <div id="eval-progress" hidden class="bg-surface rounded-md p-lg border border-bright-blue/40 shadow-[0_2px_8px_rgba(20,24,62,0.06)] flex items-center gap-md">
+        <span class="material-symbols-outlined text-[20px] text-primary animate-spin" aria-hidden="true">progress_activity</span>
+        <span class="font-title text-title-sm text-navy" data-design-text-token="title-sm">Running chunk-size evaluation suite (300, 500, 800 tokens)...</span>
+      </div>
+
+      <!-- Summary Metric Cards (4) -->
+      <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-lg items-stretch">
+        <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="h-full bg-surface rounded-md p-xl shadow-[0_2px_8px_rgba(20,24,62,0.06)] border border-outline-variant flex flex-col justify-between gap-sm">
+          <span class="font-label text-label-md text-on-surface-muted" data-design-text-token="label-md">Hit rate@5</span>
+          <p id="metric-hit-rate" class="font-headline text-headline-lg text-navy tabular-nums" data-design-text-token="headline-lg">—</p>
+          <span class="font-body text-body-sm text-on-success-container" data-design-text-token="body-sm">Expected file &amp; page in top 5</span>
+        </article>
+
+        <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="h-full bg-surface rounded-md p-xl shadow-[0_2px_8px_rgba(20,24,62,0.06)] border border-outline-variant flex flex-col justify-between gap-sm">
+          <span class="font-label text-label-md text-on-surface-muted" data-design-text-token="label-md">Average latency</span>
+          <p id="metric-latency" class="font-headline text-headline-lg text-navy tabular-nums" data-design-text-token="headline-lg">—</p>
+          <span class="font-body text-body-sm text-on-surface-muted" data-design-text-token="body-sm">Retrieval + generation average</span>
+        </article>
+
+        <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="h-full bg-surface rounded-md p-xl shadow-[0_2px_8px_rgba(20,24,62,0.06)] border border-outline-variant flex flex-col justify-between gap-sm">
+          <span class="font-label text-label-md text-on-surface-muted" data-design-text-token="label-md">Avg cost per query</span>
+          <p id="metric-cost" class="font-headline text-headline-lg text-navy tabular-nums" data-design-text-token="headline-lg">—</p>
+          <span class="font-body text-body-sm text-on-surface-muted" data-design-text-token="body-sm">Estimated LLM API cost</span>
+        </article>
+
+        <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="h-full bg-surface rounded-md p-xl shadow-[0_2px_8px_rgba(20,24,62,0.06)] border border-outline-variant flex flex-col justify-between gap-sm">
+          <span class="font-label text-label-md text-on-surface-muted" data-design-text-token="label-md">Refusal rate</span>
+          <p id="metric-refusal" class="font-headline text-headline-lg text-navy tabular-nums" data-design-text-token="headline-lg">—</p>
+          <span class="font-body text-body-sm text-on-warning-container" data-design-text-token="body-sm">Out-of-scope refusals</span>
+        </article>
+      </section>
+
+      <!-- Bar Chart: Chunk Sizes 300, 500, 800 -->
+      <section class="bg-surface rounded-md p-xl shadow-[0_2px_8px_rgba(20,24,62,0.06)] border border-outline-variant flex flex-col gap-lg">
+        <div class="flex flex-wrap items-center justify-between gap-md">
+          <div>
+            <h2 class="font-headline text-headline-sm text-navy" data-design-text-token="headline-sm">Chunk size comparison (300 vs 500 vs 800 tokens)</h2>
+            <p class="font-body text-body-sm text-on-surface-muted" data-design-text-token="body-sm">Compare Hit rate@5 and Faithfulness across chunk sizes.</p>
+          </div>
+          <div class="flex items-center gap-lg">
+            <span class="inline-flex items-center gap-xs font-label text-label-md text-navy"><span class="w-3 h-3 rounded-sm bg-primary inline-block"></span> Hit rate@5</span>
+            <span class="inline-flex items-center gap-xs font-label text-label-md text-navy"><span class="w-3 h-3 rounded-sm bg-success inline-block"></span> Faithfulness</span>
+          </div>
+        </div>
+
+        <div id="chunk-chart" class="grid grid-cols-3 gap-xl pt-md items-end h-60 border-b border-outline-variant pb-md"></div>
+      </section>
+
+      <!-- 20 Test Questions Table -->
+      <section data-component-id="table-standard" data-component-type="table" data-component-variant="standard" class="bg-surface rounded-md border border-outline-variant shadow-[0_2px_8px_rgba(20,24,62,0.06)] overflow-x-auto">
+        <div class="px-lg py-md border-b border-outline-variant flex items-center justify-between">
+          <h2 class="font-headline text-headline-sm text-navy" data-design-text-token="headline-sm">Test Set Results (20 Questions)</h2>
+          <span id="eval-summary-note" class="font-mono text-mono-sm text-on-surface-muted tabular-nums" data-design-text-token="mono-sm">—</span>
+        </div>
+        <table class="w-full text-left border-collapse">
+          <thead>
+            <tr class="bg-surface-container-low border-b border-outline-variant">
+              <th scope="col" class="px-lg py-sm font-label text-label-md text-on-surface-variant">#</th>
+              <th scope="col" class="px-lg py-sm font-label text-label-md text-on-surface-variant">Test question</th>
+              <th scope="col" class="px-lg py-sm font-label text-label-md text-on-surface-variant">Expected page</th>
+              <th scope="col" class="px-lg py-sm font-label text-label-md text-on-surface-variant">Result</th>
+              <th scope="col" class="px-lg py-sm font-label text-label-md text-on-surface-variant text-right">Faithfulness</th>
+            </tr>
+          </thead>
+          <tbody id="eval-rows" class="divide-y divide-outline-variant text-body-md"></tbody>
+        </table>
+      </section>
+    </main>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" hidden role="status" aria-live="polite" class="fixed bottom-6 right-6 z-50 flex items-center gap-sm bg-navy text-on-primary px-lg py-md rounded-md shadow-lg">
+    <span class="material-symbols-outlined text-[18px] text-success-container" aria-hidden="true">check_circle</span>
+    <span id="toast-msg" class="font-label text-label-md">Notification</span>
+  </div>
+
+  <script src="../assets/api.js"></script>
+  <script src="../assets/app.js"></script>
+</body></html>

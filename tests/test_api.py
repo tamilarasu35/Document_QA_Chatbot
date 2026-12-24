@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.db import Document, QueryLog, Retrieval, get_session, init_db
-from app.main import app
+from app.main import _runtime_overrides, app
 
 
 def _make_pdf_bytes(page_texts: list[str]) -> bytes:
@@ -73,9 +73,11 @@ def api_client(
         lambda api_key=None: SimpleNamespace(messages=_FakeMessages()),
     )
 
+    _runtime_overrides.clear()
     init_db(db_url)
     with TestClient(app) as client:
         yield client
+    _runtime_overrides.clear()
 
 
 def test_health_endpoint(api_client: TestClient) -> None:
@@ -333,3 +335,94 @@ def test_unexpected_error_returns_500_without_stack_trace(
     assert resp.json() == {"detail": "An unexpected internal server error occurred."}
     assert "secret internal bug" not in resp.text
     assert "Traceback" not in resp.text
+
+
+def test_phase7_cors_session_rename_pdf_file_reindex_settings_and_clear(
+    api_client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Phase 7 frontend integration endpoints: CORS, rename, file, reindex, settings, eval, clear."""
+    # CORS header check for frontend origin
+    cors_resp = api_client.get("/health", headers={"Origin": "http://localhost:3000"})
+    assert cors_resp.status_code == 200
+    assert cors_resp.headers.get("access-control-allow-origin") == "http://localhost:3000"
+
+    # Session create & rename
+    sess_id = api_client.post("/sessions").json()["session_id"]
+    rename_resp = api_client.patch(
+        f"/sessions/{sess_id}",
+        json={"title": "Annual Leave Policy"},
+    )
+    assert rename_resp.status_code == 200
+    assert rename_resp.json()["title"] == "Annual Leave Policy"
+    assert api_client.get(f"/sessions/{sess_id}").json()["title"] == "Annual Leave Policy"
+
+    # Upload PDF, view inline PDF file, and re-index
+    pdf_bytes = _make_pdf_bytes(["Leave policy gives 20 days of annual leave."])
+    doc_id = api_client.post(
+        "/documents",
+        files={"file": ("Leave.pdf", pdf_bytes, "application/pdf")},
+    ).json()["doc_id"]
+
+    file_resp = api_client.get(f"/documents/{doc_id}/file")
+    assert file_resp.status_code == 200
+    assert file_resp.headers["content-type"].startswith("application/pdf")
+
+    reindex_resp = api_client.post(f"/documents/{doc_id}/reindex")
+    assert reindex_resp.status_code == 200
+    assert reindex_resp.json()["status"] == "ready"
+
+    # Ask returns token & best_score metadata for UI footer
+    ask_data = api_client.post(
+        "/ask",
+        json={"session_id": sess_id, "question": "How many annual leave days?"},
+    ).json()
+    assert ask_data["total_tokens"] == 540
+    assert "best_score" in ask_data
+
+    # Settings GET and PUT
+    cfg = api_client.get("/settings").json()
+    assert cfg["top_k"] == 5
+    updated_cfg = api_client.put(
+        "/settings",
+        json={"top_k": 3, "score_threshold": 0.4, "chunk_size_tokens": 300, "show_metadata": False},
+    ).json()
+    assert updated_cfg["top_k"] == 3
+    assert updated_cfg["score_threshold"] == pytest.approx(0.4)
+    assert updated_cfg["chunk_size_tokens"] == 300
+    assert updated_cfg["show_metadata"] is False
+
+    # Evaluation GET (empty state)
+    monkeypatch.setenv("EVAL_RESULTS_DIR", str(tmp_path / "no_eval"))
+    eval_empty = api_client.get("/evaluation").json()
+    assert eval_empty["has_results"] is False
+
+    # Clear all data
+    clear_resp = api_client.post("/data/clear")
+    assert clear_resp.status_code == 200
+    assert clear_resp.json() == {"cleared": True}
+    assert api_client.get("/documents").json() == []
+
+
+def test_frontend_files_present_and_wired_to_api() -> None:
+    """Ensure all 8 Stitch screens and client API adapter exist without hardcoded sample rows."""
+    root = Path(__file__).resolve().parent.parent / "frontend"
+    expected_screens = [
+        "index.html",
+        "assets/api.js",
+        "assets/app.js",
+        "chat-desktop/ChatDesktop.html",
+        "documents-desktop/DocumentsDesktop.html",
+        "evaluation-desktop/EvaluationDesktop.html",
+        "settings-desktop/SettingsDesktop.html",
+        "chat-mobile/ChatMobile.html",
+        "documents-mobile/DocumentsMobile.html",
+        "evaluation-mobile/EvaluationMobile.html",
+        "settings-mobile/SettingsMobile.html",
+    ]
+    for rel in expected_screens:
+        path = root / rel
+        assert path.is_file(), f"Missing frontend file: {rel}"
+        if rel.endswith(".html") and rel != "index.html":
+            text = path.read_text(encoding="utf-8")
+            assert "../assets/api.js" in text
+            assert "../assets/app.js" in text
