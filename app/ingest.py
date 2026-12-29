@@ -2,6 +2,7 @@
 
 import hashlib
 import logging
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from sqlalchemy import delete, func, select
 from app import embeddings
 from app.config import get_settings
 from app.db import Chunk, Document, Page, delete_documents_by_file_name, get_session
+from app.ocr import OcrUnavailableError, ocr_page, render_page_image
 from app.vector_store import add_chunks, delete_by_file_name
 
 logger = logging.getLogger(__name__)
@@ -89,6 +91,10 @@ def extract_pages(path: str | Path, file_name: str) -> list[dict[str, Any]]:
                     "text": text,
                     "char_count": len(text),
                     "needs_ocr": not bool(text.strip()),
+                    "ocr_used": False,
+                    "ocr_confidence": None,
+                    "low_confidence": False,
+                    "ocr_error": None,
                 }
             )
     return pages
@@ -112,7 +118,7 @@ def chunk_pages(
 
     chunks: list[dict[str, Any]] = []
     for page in pages:
-        if page.get("needs_ocr"):
+        if page.get("needs_ocr") and not page.get("ocr_used"):
             continue
 
         page_text = page.get("text", "")
@@ -156,7 +162,8 @@ def _document_to_dict(
     chunk_count: int = 0,
     *,
     duplicate: bool = False,
-    needs_ocr_all: bool = False,
+    ocr_pages_count: int = 0,
+    low_confidence_pages_count: int = 0,
 ) -> dict[str, Any]:
     """Serialize a Document ORM instance to a plain dictionary."""
     return {
@@ -166,11 +173,12 @@ def _document_to_dict(
         "file_size_kb": doc.file_size_kb,
         "page_count": doc.page_count,
         "chunk_count": chunk_count,
+        "ocr_pages_count": ocr_pages_count,
+        "low_confidence_pages_count": low_confidence_pages_count,
         "status": doc.status,
         "error_message": doc.error_message,
         "uploaded_at": doc.uploaded_at.isoformat() if doc.uploaded_at else None,
         "duplicate": duplicate,
-        "needs_ocr_all": needs_ocr_all,
     }
 
 
@@ -184,8 +192,11 @@ def index_document(
     collection_name: str | None = None,
     chunk_size: int | None = None,
     chunk_overlap: int | None = None,
+    render_page_fn: Callable[[str | Path, int, int | None], Any] | None = None,
+    ocr_fn: Callable[[Any, str | None], tuple[str, float]] | None = None,
+    page_images_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Validate, deduplicate, extract, chunk, embed, and store a PDF in Chroma and SQLite."""
+    """Validate, deduplicate, extract (with OCR when needed), chunk, embed, and store a PDF."""
     file_path = Path(path)
     size_bytes = file_path.stat().st_size
     validate_pdf(file_path, size_bytes)
@@ -203,7 +214,31 @@ def index_document(
                     )
                     or 0
                 )
-                return _document_to_dict(existing, chunk_count=existing_chunks, duplicate=True)
+                ocr_cnt = (
+                    session.scalar(
+                        select(func.count(Page.page_id)).where(
+                            Page.doc_id == existing.doc_id,
+                            Page.ocr_used.is_(True),
+                        )
+                    )
+                    or 0
+                )
+                low_cnt = (
+                    session.scalar(
+                        select(func.count(Page.page_id)).where(
+                            Page.doc_id == existing.doc_id,
+                            Page.low_confidence.is_(True),
+                        )
+                    )
+                    or 0
+                )
+                return _document_to_dict(
+                    existing,
+                    chunk_count=existing_chunks,
+                    duplicate=True,
+                    ocr_pages_count=int(ocr_cnt),
+                    low_confidence_pages_count=int(low_cnt),
+                )
 
             session.execute(delete(Chunk).where(Chunk.doc_id == existing.doc_id))
             session.execute(delete(Page).where(Page.doc_id == existing.doc_id))
@@ -227,7 +262,48 @@ def index_document(
             doc_id = doc.doc_id
 
     try:
+        settings = get_settings()
+        renderer = render_page_image if render_page_fn is None else render_page_fn
+        recognizer = ocr_page if ocr_fn is None else ocr_fn
+        images_root = Path(
+            settings.page_images_dir if page_images_dir is None else page_images_dir
+        )
+
         pages = extract_pages(file_path, file_name)
+        ocr_errors: list[str] = []
+
+        for page_data in pages:
+            if not page_data.get("needs_ocr"):
+                continue
+            if not settings.ocr_enabled:
+                page_data["ocr_error"] = "OCR is disabled (OCR_ENABLED=false)."
+                continue
+
+            page_num = int(page_data["page_number"])
+            try:
+                rendered_image = renderer(file_path, page_num, settings.ocr_dpi)
+                doc_image_dir = images_root / doc_id
+                doc_image_dir.mkdir(parents=True, exist_ok=True)
+                rendered_image.save(str(doc_image_dir / f"{page_num}.png"))
+
+                ocr_text, mean_conf = recognizer(rendered_image, settings.ocr_langs)
+                page_data["ocr_used"] = True
+                page_data["ocr_confidence"] = float(mean_conf)
+                page_data["low_confidence"] = bool(mean_conf < settings.ocr_min_confidence)
+                page_data["text"] = ocr_text
+                page_data["char_count"] = len(ocr_text)
+            except (OcrUnavailableError, OSError, RuntimeError, ValueError) as exc:
+                reason = str(exc) or exc.__class__.__name__
+                logger.warning(
+                    "OCR skipped for '%s' page %d: %s",
+                    file_name,
+                    page_num,
+                    reason,
+                )
+                page_data["ocr_used"] = False
+                page_data["ocr_error"] = reason
+                ocr_errors.append(f"Page {page_num}: {reason}")
+
         chunks = chunk_pages(pages, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
         embedder = embeddings.embed_texts if embed_fn is None else embed_fn
         vectors = embedder([c["text"] for c in chunks]) if chunks else []
@@ -251,6 +327,10 @@ def index_document(
                     page_number=int(page_data["page_number"]),
                     char_count=int(page_data["char_count"]),
                     needs_ocr=bool(page_data["needs_ocr"]),
+                    ocr_used=bool(page_data.get("ocr_used", False)),
+                    ocr_confidence=page_data.get("ocr_confidence"),
+                    low_confidence=bool(page_data.get("low_confidence", False)),
+                    ocr_error=page_data.get("ocr_error"),
                 )
                 session.add(page_row)
                 session.flush()
@@ -274,21 +354,19 @@ def index_document(
                     )
                 )
 
+            ocr_pages_count = sum(1 for p in pages if p.get("ocr_used"))
+            low_confidence_pages_count = sum(1 for p in pages if p.get("low_confidence"))
             db_doc.page_count = len(pages)
-            if pages and all(bool(p.get("needs_ocr")) for p in pages):
-                db_doc.status = "failed"
-                db_doc.error_message = (
-                    "No extractable text found (scanned PDF; OCR is required)."
-                )
-                session.flush()
-                return _document_to_dict(
-                    db_doc, chunk_count=0, duplicate=False, needs_ocr_all=True
-                )
-
             db_doc.status = "ready"
-            db_doc.error_message = None
+            db_doc.error_message = "; ".join(ocr_errors) if ocr_errors else None
             session.flush()
-            return _document_to_dict(db_doc, chunk_count=len(chunks), duplicate=False)
+            return _document_to_dict(
+                db_doc,
+                chunk_count=len(chunks),
+                duplicate=False,
+                ocr_pages_count=ocr_pages_count,
+                low_confidence_pages_count=low_confidence_pages_count,
+            )
     except Exception as exc:
         logger.exception("Failed to index document '%s' (doc_id=%s)", file_name, doc_id)
         with get_session(database_url) as session:
@@ -307,7 +385,12 @@ def delete_document(
     chroma_dir: str | Path | None = None,
     collection_name: str | None = None,
 ) -> dict[str, int]:
-    """Delete a document's vectors from ChromaDB and its rows from SQLite."""
+    """Delete a document's vectors from ChromaDB, its DB rows, and page images."""
+    settings = get_settings()
+    with get_session(database_url) as session:
+        doc_ids = list(
+            session.scalars(select(Document.doc_id).where(Document.file_name == file_name)).all()
+        )
     vectors_deleted = delete_by_file_name(
         file_name,
         persist_dir=chroma_dir,
@@ -317,6 +400,8 @@ def delete_document(
         file_name,
         database_url=database_url,
     )
+    for did in doc_ids:
+        shutil.rmtree(Path(settings.page_images_dir) / did, ignore_errors=True)
     return {
         "vectors_deleted": vectors_deleted,
         "documents_deleted": documents_deleted,

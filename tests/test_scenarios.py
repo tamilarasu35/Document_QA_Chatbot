@@ -59,12 +59,14 @@ def qa_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     db_url = f"sqlite:///{(tmp_path / 'qa.db').as_posix()}"
     chroma_dir = tmp_path / "chroma"
     upload_dir = tmp_path / "uploads"
+    page_images_dir = tmp_path / "page_images"
 
     monkeypatch.setattr("app.config.load_dotenv", lambda **kwargs: False)
     monkeypatch.setenv("DATABASE_URL", db_url)
     monkeypatch.setenv("CHROMA_DIR", str(chroma_dir))
     monkeypatch.setenv("CHROMA_COLLECTION", "docs")
     monkeypatch.setenv("UPLOAD_DIR", str(upload_dir))
+    monkeypatch.setenv("PAGE_IMAGES_DIR", str(page_images_dir))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "qa-anthropic-key")
     monkeypatch.setenv("OPENAI_API_KEY", "qa-openai-key")
     monkeypatch.setenv("SCORE_THRESHOLD", "0.35")
@@ -227,17 +229,21 @@ def test_validation_and_upload_error_scenarios(
     assert r_enc.status_code == 400
     assert "encrypted" in r_enc.json()["detail"].lower()
 
-    # 12. Image-only / scanned PDF -> pages flagged needs_ocr=True, user sees clear message
+    # 12. Image-only / scanned PDF -> pages flagged needs_ocr=True, skip reason stored, doc stays ready
+    monkeypatch.setenv("OCR_ENABLED", "false")
     scanned_pdf = _make_pdf(["", ""])
     r_scan = _upload(client, "scanned.pdf", scanned_pdf)
-    assert r_scan.status_code == 400
-    assert "ocr" in r_scan.json()["detail"].lower()
+    assert r_scan.status_code == 200
+    assert r_scan.json()["status"] == "ready"
     with get_session(db_url) as session:
         scan_doc = session.scalar(select(Document).where(Document.file_name == "scanned.pdf"))
         assert scan_doc is not None
+        assert scan_doc.status == "ready"
         pages = session.scalars(select(Page).where(Page.doc_id == scan_doc.doc_id)).all()
         assert len(pages) == 2
         assert all(p.needs_ocr is True for p in pages)
+        assert all("ocr" in (p.ocr_error or "").lower() for p in pages)
+    monkeypatch.delenv("OCR_ENABLED", raising=False)
 
     # 13. Oversized file over MAX_UPLOAD_MB -> rejected with 400
     monkeypatch.setenv("MAX_UPLOAD_MB", "0")

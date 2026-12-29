@@ -20,7 +20,9 @@ from sqlalchemy import (
     Uuid,
     create_engine,
     event,
+    inspect,
     select,
+    text,
 )
 from sqlalchemy.orm import (
     DeclarativeBase,
@@ -76,6 +78,10 @@ class Page(Base):
     page_number: Mapped[int] = mapped_column(Integer, nullable=False)
     char_count: Mapped[int] = mapped_column(Integer, nullable=False)
     needs_ocr: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    ocr_used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    ocr_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    low_confidence: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    ocr_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     document: Mapped[Document] = relationship(back_populates="pages")
     chunks: Mapped[list["Chunk"]] = relationship(
@@ -247,6 +253,24 @@ def get_engine(database_url: str | None = None) -> Engine:
         return engine
 
 
+def _migrate_pages_table(engine: Engine) -> None:
+    """Add OCR metadata columns to existing `pages` tables if they are missing."""
+    inspector = inspect(engine)
+    if "pages" not in inspector.get_table_names():
+        return
+    existing_columns = {col["name"] for col in inspector.get_columns("pages")}
+    migrations = [
+        ("ocr_used", "ALTER TABLE pages ADD COLUMN ocr_used BOOLEAN NOT NULL DEFAULT 0"),
+        ("ocr_confidence", "ALTER TABLE pages ADD COLUMN ocr_confidence FLOAT"),
+        ("low_confidence", "ALTER TABLE pages ADD COLUMN low_confidence BOOLEAN NOT NULL DEFAULT 0"),
+        ("ocr_error", "ALTER TABLE pages ADD COLUMN ocr_error TEXT"),
+    ]
+    with engine.begin() as conn:
+        for column_name, ddl in migrations:
+            if column_name not in existing_columns:
+                conn.execute(text(ddl))
+
+
 def init_db(database_url: str | None = None) -> Engine:
     """Initialize database tables once per URL and return the SQLAlchemy Engine."""
     resolved_url = get_settings().database_url if database_url is None else database_url
@@ -254,6 +278,7 @@ def init_db(database_url: str | None = None) -> Engine:
     with _ENGINE_LOCK:
         if resolved_url not in _INITIALIZED_URLS:
             Base.metadata.create_all(engine)
+            _migrate_pages_table(engine)
             _INITIALIZED_URLS.add(resolved_url)
     return engine
 

@@ -1,6 +1,7 @@
 """FastAPI application entry point for DocQA."""
 
 import logging
+import shutil
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -15,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from openai import APIError as OpenAIAPIError
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.answer import ask
@@ -255,15 +256,9 @@ def upload_document(file: Annotated[UploadFile, File()]) -> dict[str, Any]:
             "page_count": result["page_count"],
             "status": result["status"],
             "duplicate": True,
+            "ocr_pages_count": result.get("ocr_pages_count", 0),
+            "low_confidence_pages_count": result.get("low_confidence_pages_count", 0),
         }
-
-    if result.get("needs_ocr_all"):
-        _safe_unlink(temp_path)
-        raise HTTPException(
-            status_code=400,
-            detail=result.get("error_message")
-            or "No extractable text found (scanned PDF; OCR is required).",
-        )
 
     if result.get("status") == "failed":
         _safe_unlink(temp_path)
@@ -283,19 +278,34 @@ def upload_document(file: Annotated[UploadFile, File()]) -> dict[str, Any]:
         "page_count": result["page_count"],
         "status": result["status"],
         "duplicate": False,
+        "ocr_pages_count": result.get("ocr_pages_count", 0),
+        "low_confidence_pages_count": result.get("low_confidence_pages_count", 0),
     }
 
 
 @app.get("/documents")
 def list_documents() -> list[dict[str, Any]]:
-    """List indexed documents with status, page count, chunk count, and upload timestamp."""
+    """List indexed documents with status, page, chunk, and OCR counts."""
     with get_session() as session:
-        rows = session.execute(
-            select(Document, func.count(Chunk.chunk_id))
-            .outerjoin(Chunk, Chunk.doc_id == Document.doc_id)
-            .group_by(Document.doc_id)
-            .order_by(Document.uploaded_at.desc())
+        docs = session.scalars(
+            select(Document).order_by(Document.uploaded_at.desc())
         ).all()
+        chunk_counts = dict(
+            session.execute(
+                select(Chunk.doc_id, func.count(Chunk.chunk_id)).group_by(Chunk.doc_id)
+            ).all()
+        )
+        ocr_rows = session.execute(
+            select(
+                Page.doc_id,
+                func.sum(case((Page.ocr_used.is_(True), 1), else_=0)),
+                func.sum(case((Page.low_confidence.is_(True), 1), else_=0)),
+            ).group_by(Page.doc_id)
+        ).all()
+        ocr_stats = {
+            doc_id: (int(ocr_cnt or 0), int(low_cnt or 0))
+            for doc_id, ocr_cnt, low_cnt in ocr_rows
+        }
 
         return [
             {
@@ -303,11 +313,13 @@ def list_documents() -> list[dict[str, Any]]:
                 "file_name": doc.file_name,
                 "status": doc.status,
                 "page_count": doc.page_count,
-                "chunk_count": int(chunk_count or 0),
+                "chunk_count": int(chunk_counts.get(doc.doc_id, 0) or 0),
+                "ocr_pages_count": ocr_stats.get(doc.doc_id, (0, 0))[0],
+                "low_confidence_pages_count": ocr_stats.get(doc.doc_id, (0, 0))[1],
                 "error_message": doc.error_message,
                 "uploaded_at": doc.uploaded_at.isoformat() if doc.uploaded_at else None,
             }
-            for doc, chunk_count in rows
+            for doc in docs
         ]
 
 
@@ -412,6 +424,7 @@ def remove_document(doc_id: str) -> dict[str, Any]:
 
         session.delete(doc)
 
+    shutil.rmtree(Path(settings.page_images_dir) / doc_id, ignore_errors=True)
     upload_dir = Path(settings.upload_dir)
     if upload_dir.exists():
         suffix = f"_{file_name}"

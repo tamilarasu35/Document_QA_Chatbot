@@ -21,6 +21,18 @@ def _get_float(name: str, default: float) -> float:
     return float(value) if value is not None and value != "" else default
 
 
+def _get_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None or value == "":
+        return default
+    lowered = value.strip().lower()
+    if lowered in {"1", "true", "yes", "on"}:
+        return True
+    if lowered in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
 @dataclass(frozen=True)
 class Settings:
     """Configuration settings for the DocQA application."""
@@ -61,6 +73,12 @@ class Settings:
     api_url: str
     cors_origins: str
     frontend_port: int
+    ocr_enabled: bool
+    ocr_langs: str
+    ocr_dpi: int
+    ocr_min_confidence: float
+    tesseract_cmd: str
+    page_images_dir: str
 
 
 def get_settings() -> Settings:
@@ -109,6 +127,12 @@ def get_settings() -> Settings:
             "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173",
         ),
         frontend_port=_get_int("FRONTEND_PORT", 3000),
+        ocr_enabled=_get_bool("OCR_ENABLED", True),
+        ocr_langs=_get_str("OCR_LANGS", "eng+tam"),
+        ocr_dpi=_get_int("OCR_DPI", 300),
+        ocr_min_confidence=_get_float("OCR_MIN_CONFIDENCE", 60.0),
+        tesseract_cmd=_get_str("TESSERACT_CMD", ""),
+        page_images_dir=_get_str("PAGE_IMAGES_DIR", "data/page_images"),
     )
 
 

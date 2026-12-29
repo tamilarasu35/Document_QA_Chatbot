@@ -12,3 +12,5 @@ pandas
 pytest
 httpx
 python-multipart
+pytesseract
+pillow
