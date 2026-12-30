@@ -11,7 +11,10 @@ import httpx
 from anthropic import Anthropic
 
 from app.config import get_settings
+from app.db import Document, get_session
+from app.intent import classify_intent, detect_language
 from app.retrieve import retrieve
+from app.summarize import summarize_documents
 
 SYSTEM_PROMPT = (
     "Answer ONLY from the numbered sources. Cite every claim as [S1], [S2]. "
@@ -131,6 +134,25 @@ def _call_gemini_generate(
     return "".join(parts).strip(), input_tokens, output_tokens
 
 
+def _resolve_doc_ids_for_summary(
+    user_id: str | None,
+    file_name: str | None,
+    database_url: str | None = None,
+) -> list[str]:
+    """Return document IDs belonging to user_id (optionally filtered by file_name)."""
+    from sqlalchemy import select
+
+    with get_session(database_url) as session:
+        stmt = select(Document.doc_id).where(Document.status != "failed")
+        if user_id is not None:
+            stmt = stmt.where(Document.user_id == user_id)
+        else:
+            stmt = stmt.where(Document.user_id.is_(None))
+        if file_name:
+            stmt = stmt.where(Document.file_name == file_name)
+        return list(session.scalars(stmt.order_by(Document.file_name.asc())).all())
+
+
 def ask(
     question: str,
     file_name: str | None = None,
@@ -145,8 +167,30 @@ def ask(
     embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
     persist_dir: str | Path | None = None,
     collection_name: str | None = None,
+    database_url: str | None = None,
+    doc_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Retrieve sources, enforce threshold/citation guards, and return a cited answer."""
+    """Route by intent: summarize whole docs or retrieve sources and return a cited answer."""
+    intent = classify_intent(question)
+    if intent == "summarize":
+        target_doc_ids = (
+            doc_ids
+            if doc_ids is not None
+            else _resolve_doc_ids_for_summary(
+                user_id=user_id,
+                file_name=file_name,
+                database_url=database_url,
+            )
+        )
+        return summarize_documents(
+            target_doc_ids,
+            user_id=user_id,
+            language=detect_language(question),
+            client=client,
+            model_name=model_name,
+            database_url=database_url,
+        )
+
     start_time = time.perf_counter()
     settings = get_settings()
     resolved_k = settings.top_k if k is None else k
@@ -186,6 +230,9 @@ def ask(
             "input_tokens": 0,
             "output_tokens": 0,
             "cost_usd": 0.0,
+            "route_used": "qa",
+            "cached": False,
+            "batches_used": 0,
         }
 
     context = build_context(hits)
@@ -252,6 +299,9 @@ def ask(
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cost_usd": cost_usd,
+            "route_used": "qa",
+            "cached": False,
+            "batches_used": 0,
         }
 
     cited_indices = sorted(
@@ -276,6 +326,9 @@ def ask(
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cost_usd": cost_usd,
+            "route_used": "qa",
+            "cached": False,
+            "batches_used": 0,
         }
 
     latency_ms = int((time.perf_counter() - start_time) * 1000)
@@ -289,6 +342,9 @@ def ask(
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "cost_usd": cost_usd,
+        "route_used": "qa",
+        "cached": False,
+        "batches_used": 0,
     }
 
 
@@ -361,8 +417,37 @@ def stream_ask(
     embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
     persist_dir: str | Path | None = None,
     collection_name: str | None = None,
+    database_url: str | None = None,
+    doc_ids: list[str] | None = None,
 ) -> Iterator[tuple[str, Any]]:
-    """Stream RAG output yielding ('sources', hits), ('token', delta)..., and ('done', result)."""
+    """Stream RAG or whole-document summary yielding ('sources', hits), ('token', delta)..., ('done', result)."""
+    if classify_intent(question) == "summarize":
+        target_doc_ids = (
+            doc_ids
+            if doc_ids is not None
+            else _resolve_doc_ids_for_summary(
+                user_id=user_id,
+                file_name=file_name,
+                database_url=database_url,
+            )
+        )
+        summary_result = summarize_documents(
+            target_doc_ids,
+            user_id=user_id,
+            language=detect_language(question),
+            client=client,
+            model_name=model_name,
+            database_url=database_url,
+        )
+        yield ("sources", summary_result["sources"])
+        if not summary_result["refused"] and summary_result["summary"]:
+            text = str(summary_result["summary"])
+            for line in text.splitlines(keepends=True):
+                if line:
+                    yield ("token", line)
+        yield ("done", summary_result)
+        return
+
     start_time = time.perf_counter()
     settings = get_settings()
     resolved_k = settings.top_k if k is None else k
@@ -535,5 +620,8 @@ def stream_ask(
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cost_usd": cost_usd,
+            "route_used": "qa",
+            "cached": False,
+            "batches_used": 0,
         },
     )

@@ -216,6 +216,8 @@ class QueryLog(Base):
     top_k: Mapped[int] = mapped_column(Integer, nullable=False)
     best_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     refused: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    route_used: Mapped[str] = mapped_column(String(20), nullable=False, default="qa")
+    batches_used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -224,6 +226,35 @@ class QueryLog(Base):
     message: Mapped[Message | None] = relationship(back_populates="query_log")
     retrievals: Mapped[list["Retrieval"]] = relationship(
         back_populates="query_log", cascade="all, delete-orphan"
+    )
+
+
+class Summary(Base):
+    """Cached whole-document summary keyed by doc_id, user_id, content_hash, and language."""
+
+    __tablename__ = "summaries"
+
+    summary_id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    doc_id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False),
+        ForeignKey("documents.doc_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    user_id: Mapped[str | None] = mapped_column(
+        Uuid(as_uuid=False),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    content_hash: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    language: Mapped[str] = mapped_column(String(16), nullable=False, default="en")
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    citations_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
 
 
@@ -371,6 +402,22 @@ def _migrate_auth_columns(engine: Engine) -> None:
                     conn.execute(text("PRAGMA foreign_keys=ON"))
 
 
+def _migrate_query_logs_table(engine: Engine) -> None:
+    """Add Phase 21 routing/batch columns to existing `query_logs` tables if missing."""
+    inspector = inspect(engine)
+    if "query_logs" not in inspector.get_table_names():
+        return
+    existing_cols = {col["name"] for col in inspector.get_columns("query_logs")}
+    migrations = [
+        ("route_used", "ALTER TABLE query_logs ADD COLUMN route_used VARCHAR(20) NOT NULL DEFAULT 'qa'"),
+        ("batches_used", "ALTER TABLE query_logs ADD COLUMN batches_used INTEGER NOT NULL DEFAULT 0"),
+    ]
+    with engine.begin() as conn:
+        for col_name, ddl in migrations:
+            if col_name not in existing_cols:
+                conn.execute(text(ddl))
+
+
 def init_db(database_url: str | None = None) -> Engine:
     """Initialize database tables once per URL and return the SQLAlchemy Engine."""
     resolved_url = get_settings().database_url if database_url is None else database_url
@@ -380,6 +427,7 @@ def init_db(database_url: str | None = None) -> Engine:
             Base.metadata.create_all(engine)
             _migrate_pages_table(engine)
             _migrate_auth_columns(engine)
+            _migrate_query_logs_table(engine)
             _INITIALIZED_URLS.add(resolved_url)
     return engine
 

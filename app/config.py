@@ -89,6 +89,8 @@ class Settings:
     jwt_expire_minutes: int
     redis_url: str
     rq_queue_name: str
+    summary_direct_char_limit: int
+    summary_pages_per_batch: int
 
 
 def get_settings() -> Settings:
@@ -153,6 +155,8 @@ def get_settings() -> Settings:
         jwt_expire_minutes=_get_int("JWT_EXPIRE_MINUTES", 1440),
         redis_url=_get_str("REDIS_URL", "redis://localhost:6379/0"),
         rq_queue_name=_get_str("RQ_QUEUE_NAME", "ingest"),
+        summary_direct_char_limit=_get_int("SUMMARY_DIRECT_CHAR_LIMIT", 80000),
+        summary_pages_per_batch=_get_int("SUMMARY_PAGES_PER_BATCH", 8),
     )
 
 

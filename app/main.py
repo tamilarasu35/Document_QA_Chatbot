@@ -746,8 +746,10 @@ def ask_question(
             message_id=assistant_message.message_id,
             question=body.question,
             top_k=resolved_top_k,
-            best_score=result["best_score"],
+            best_score=result.get("best_score"),
             refused=result["refused"],
+            route_used=str(result.get("route_used", "qa")),
+            batches_used=int(result.get("batches_used", 0)),
             latency_ms=result["latency_ms"],
             input_tokens=result["input_tokens"],
             output_tokens=result["output_tokens"],
@@ -785,17 +787,30 @@ def ask_question(
     excerpt_limit = settings.source_excerpt_chars
     input_tokens = int(result.get("input_tokens", 0))
     output_tokens = int(result.get("output_tokens", 0))
+    route_used = str(result.get("route_used", "qa"))
+    formatted_citations = [
+        (
+            {
+                "file_name": c["file_name"],
+                "page_start": c.get("page_start", c.get("page_number")),
+                "page_end": c.get("page_end", c.get("page_number")),
+                "page_number": c.get("page_number", c.get("page_start")),
+            }
+            if route_used == "summarize"
+            else {
+                "file_name": c["file_name"],
+                "page_number": c["page_number"],
+            }
+        )
+        for c in result["citations"]
+    ]
     return {
         "message_id": message_id,
         "answer": result["answer"],
         "refused": result["refused"],
-        "citations": [
-            {
-                "file_name": c["file_name"],
-                "page_number": c["page_number"],
-            }
-            for c in result["citations"]
-        ],
+        "route_used": route_used,
+        "cached": bool(result.get("cached", False)),
+        "citations": formatted_citations,
         "sources": [
             {
                 "rank": idx,
@@ -806,7 +821,7 @@ def ask_question(
             }
             for idx, s in enumerate(result["sources"], start=1)
         ],
-        "best_score": result["best_score"],
+        "best_score": result.get("best_score"),
         "latency_ms": result["latency_ms"],
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
@@ -848,8 +863,10 @@ def _persist_ask_result(
             message_id=assistant_message.message_id,
             question=question,
             top_k=top_k,
-            best_score=result["best_score"],
+            best_score=result.get("best_score"),
             refused=result["refused"],
+            route_used=str(result.get("route_used", "qa")),
+            batches_used=int(result.get("batches_used", 0)),
             latency_ms=result["latency_ms"],
             input_tokens=result["input_tokens"],
             output_tokens=result["output_tokens"],
@@ -955,11 +972,21 @@ async def ask_question_stream(
                         payload,
                     )
                     citations = [
-                        {
-                            "chunk_id": c.get("chunk_id"),
-                            "file_name": c["file_name"],
-                            "page_number": c["page_number"],
-                        }
+                        (
+                            {
+                                "chunk_id": c.get("chunk_id"),
+                                "file_name": c["file_name"],
+                                "page_start": c.get("page_start", c.get("page_number")),
+                                "page_end": c.get("page_end", c.get("page_number")),
+                                "page_number": c.get("page_number", c.get("page_start")),
+                            }
+                            if payload.get("route_used") == "summarize"
+                            else {
+                                "chunk_id": c.get("chunk_id"),
+                                "file_name": c["file_name"],
+                                "page_number": c["page_number"],
+                            }
+                        )
                         for c in payload.get("citations", [])
                     ]
                     yield _sse_event(
@@ -967,6 +994,8 @@ async def ask_question_stream(
                         {
                             "message_id": message_id,
                             "refused": bool(payload["refused"]),
+                            "route_used": str(payload.get("route_used", "qa")),
+                            "cached": bool(payload.get("cached", False)),
                             "citations": citations,
                             "latency_ms": int(payload["latency_ms"]),
                             "cost_usd": float(payload["cost_usd"]),
