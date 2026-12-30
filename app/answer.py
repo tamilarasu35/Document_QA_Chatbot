@@ -1,8 +1,9 @@
 """Grounded prompt building, LLM call, and citation parsing."""
 
+import json
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -286,3 +287,247 @@ def ask(
         "output_tokens": output_tokens,
         "cost_usd": cost_usd,
     }
+
+
+def _stream_gemini_generate(
+    *,
+    model_name: str,
+    max_tokens: int,
+    system_prompt: str,
+    user_prompt: str,
+    api_key: str,
+    base_url: str,
+    client: Any | None = None,
+) -> Iterator[tuple[str, Any]]:
+    """Stream text deltas from Gemini streamGenerateContent SSE endpoint."""
+    normalized_model = model_name.removeprefix("models/")
+    url = f"{base_url.rstrip('/')}/models/{normalized_model}:streamGenerateContent"
+    payload = {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": {"maxOutputTokens": max_tokens},
+    }
+    headers = {"x-goog-api-key": api_key}
+    params = {"alt": "sse"}
+    input_tokens = 0
+    output_tokens = 0
+
+    def _consume(http_client: httpx.Client) -> Iterator[tuple[str, Any]]:
+        nonlocal input_tokens, output_tokens
+        with http_client.stream("POST", url, params=params, headers=headers, json=payload) as resp:
+            resp.raise_for_status()
+            for line in resp.iter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                raw_json = line[5:].strip()
+                if not raw_json or raw_json == "[DONE]":
+                    continue
+                data = json.loads(raw_json)
+                usage = data.get("usageMetadata") or {}
+                if usage:
+                    input_tokens = int(usage.get("promptTokenCount", input_tokens) or 0)
+                    output_tokens = int(usage.get("candidatesTokenCount", output_tokens) or 0)
+                candidates = data.get("candidates") or []
+                if candidates:
+                    content = candidates[0].get("content") or {}
+                    for part in content.get("parts") or []:
+                        text = part.get("text")
+                        if isinstance(text, str) and text:
+                            yield ("token", text)
+
+    if client is not None:
+        yield from _consume(client)
+    else:
+        with httpx.Client(timeout=60.0) as managed_client:
+            yield from _consume(managed_client)
+
+    yield ("usage", (input_tokens, output_tokens))
+
+
+def stream_ask(
+    question: str,
+    file_name: str | None = None,
+    *,
+    k: int | None = None,
+    score_threshold: float | None = None,
+    mode: str | None = None,
+    model_name: str | None = None,
+    retrieve_fn: Callable[..., list[dict[str, Any]]] | None = None,
+    client: Any | None = None,
+    embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
+    persist_dir: str | Path | None = None,
+    collection_name: str | None = None,
+) -> Iterator[tuple[str, Any]]:
+    """Stream RAG output yielding ('sources', hits), ('token', delta)..., and ('done', result)."""
+    start_time = time.perf_counter()
+    settings = get_settings()
+    resolved_k = settings.top_k if k is None else k
+    if score_threshold is not None:
+        resolved_threshold = score_threshold
+    elif settings.rerank_enabled:
+        resolved_threshold = settings.rerank_threshold
+    else:
+        resolved_threshold = settings.score_threshold
+
+    if retrieve_fn is not None:
+        hits = retrieve_fn(question, k=resolved_k, file_name=file_name)
+    else:
+        extra_kwargs: dict[str, Any] = {}
+        if mode is not None:
+            extra_kwargs["mode"] = mode
+        if embed_fn is not None:
+            extra_kwargs["embed_fn"] = embed_fn
+        if persist_dir is not None:
+            extra_kwargs["persist_dir"] = persist_dir
+        if collection_name is not None:
+            extra_kwargs["collection_name"] = collection_name
+        hits = retrieve(question, k=resolved_k, file_name=file_name, **extra_kwargs)
+
+    yield ("sources", hits)
+
+    best_score = max((float(hit["score"]) for hit in hits), default=0.0)
+    if not hits or best_score < resolved_threshold:
+        latency_ms = int((time.perf_counter() - start_time) * 1000)
+        yield (
+            "done",
+            {
+                "answer": "I don't know",
+                "refused": True,
+                "citations": [],
+                "sources": hits,
+                "best_score": best_score,
+                "latency_ms": latency_ms,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cost_usd": 0.0,
+            },
+        )
+        return
+
+    context = build_context(hits)
+    resolved_model = settings.model_name if model_name is None else model_name
+    user_prompt = f"Sources:\n{context}\n\nQuestion: {question}"
+
+    if client is not None and hasattr(client, "messages"):
+        provider = "anthropic"
+    elif client is not None and hasattr(client, "stream"):
+        provider = "gemini"
+    else:
+        provider = _resolve_llm_provider(resolved_model, settings.llm_provider)
+
+    deltas: list[str] = []
+    input_tokens = 0
+    output_tokens = 0
+
+    if provider == "gemini":
+        if client is None and not settings.gemini_api_key:
+            raise ValueError("GEMINI_API_KEY must be set before calling Gemini.")
+        gemini_model = (
+            settings.gemini_model_name
+            if resolved_model.lower().startswith("claude")
+            else resolved_model
+        )
+        for event_type, value in _stream_gemini_generate(
+            model_name=gemini_model,
+            max_tokens=settings.max_tokens,
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            api_key=settings.gemini_api_key,
+            base_url=settings.gemini_base_url,
+            client=client,
+        ):
+            if event_type == "token":
+                deltas.append(value)
+                yield ("token", value)
+            elif event_type == "usage":
+                input_tokens, output_tokens = value
+    else:
+        if client is None and not settings.anthropic_api_key:
+            raise ValueError("ANTHROPIC_API_KEY must be set before calling Claude.")
+        anthropic_client = (
+            client if client is not None else Anthropic(api_key=settings.anthropic_api_key)
+        )
+        with anthropic_client.messages.stream(
+            model=resolved_model,
+            max_tokens=settings.max_tokens,
+            system=SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": user_prompt}],
+        ) as stream:
+            for delta in stream.text_stream:
+                if delta:
+                    deltas.append(delta)
+                    yield ("token", delta)
+            if hasattr(stream, "get_final_message"):
+                final_msg = stream.get_final_message()
+                usage = getattr(final_msg, "usage", None)
+                input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
+                output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+
+    raw_answer = "".join(deltas)
+    cost_usd = _compute_cost_usd(
+        input_tokens,
+        output_tokens,
+        settings.price_input_per_mtok,
+        settings.price_output_per_mtok,
+    )
+
+    if raw_answer.strip() == "I don't know":
+        latency_ms = int((time.perf_counter() - start_time) * 1000)
+        yield (
+            "done",
+            {
+                "answer": "I don't know",
+                "refused": True,
+                "citations": [],
+                "sources": hits,
+                "best_score": best_score,
+                "latency_ms": latency_ms,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cost_usd": cost_usd,
+            },
+        )
+        return
+
+    cited_indices = sorted(
+        {
+            int(num)
+            for num in _CITATION_PATTERN.findall(raw_answer)
+            if 1 <= int(num) <= len(hits)
+        }
+    )
+    cleaned_answer = _strip_invalid_citations(raw_answer, len(hits))
+    citations = [hits[idx - 1] for idx in cited_indices]
+
+    latency_ms = int((time.perf_counter() - start_time) * 1000)
+    if not citations:
+        yield (
+            "done",
+            {
+                "answer": "I don't know",
+                "refused": True,
+                "citations": [],
+                "sources": hits,
+                "best_score": best_score,
+                "latency_ms": latency_ms,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cost_usd": cost_usd,
+            },
+        )
+        return
+
+    yield (
+        "done",
+        {
+            "answer": cleaned_answer,
+            "refused": False,
+            "citations": citations,
+            "sources": hits,
+            "best_score": best_score,
+            "latency_ms": latency_ms,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cost_usd": cost_usd,
+        },
+    )

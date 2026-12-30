@@ -196,6 +196,7 @@ def index_document(
     render_page_fn: Callable[[str | Path, int, int | None], Any] | None = None,
     ocr_fn: Callable[[Any, str | None], tuple[str, float]] | None = None,
     page_images_dir: str | Path | None = None,
+    upload_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Validate, deduplicate, extract (with OCR when needed), chunk, embed, and store a PDF."""
     file_path = Path(path)
@@ -264,6 +265,14 @@ def index_document(
 
     try:
         settings = get_settings()
+        stored_uploads_dir = Path(
+            settings.upload_dir if upload_dir is None else upload_dir
+        )
+        stored_uploads_dir.mkdir(parents=True, exist_ok=True)
+        stored_pdf_path = stored_uploads_dir / f"{doc_id}.pdf"
+        if file_path.resolve() != stored_pdf_path.resolve():
+            shutil.copy2(file_path, stored_pdf_path)
+
         renderer = render_page_image if render_page_fn is None else render_page_fn
         recognizer = ocr_page if ocr_fn is None else ocr_fn
         images_root = Path(
@@ -406,6 +415,7 @@ def delete_document(
     )
     for did in doc_ids:
         shutil.rmtree(Path(settings.page_images_dir) / did, ignore_errors=True)
+        (Path(settings.upload_dir) / f"{did}.pdf").unlink(missing_ok=True)
     if database_url is None or database_url == settings.database_url:
         rebuild_keyword_index(database_url)
     return {

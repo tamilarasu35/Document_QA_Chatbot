@@ -167,25 +167,42 @@ def test_streamlit_app_renders_with_mocked_backend(monkeypatch: pytest.MonkeyPat
             }
         ],
     )
-    monkeypatch.setattr(
-        app_module,
-        "ask_question_api",
-        lambda _url, session_id, question, file_name=None: {
-            "message_id": "m1",
-            "answer": "Annual leave is 20 days [S1].",
-            "refused": False,
-            "citations": [{"file_name": "Leave_Policy.pdf", "page_number": 2}],
-            "sources": [
-                {
-                    "rank": 1,
-                    "file_name": "Leave_Policy.pdf",
-                    "page_number": 2,
-                    "score": 0.92,
-                    "text": "Employees receive 20 days of annual leave.",
-                }
-            ],
-        },
-    )
+    def _fake_stream(_url, session_id, question, file_name=None):
+        yield (
+            "sources",
+            {
+                "sources": [
+                    {
+                        "rank": 1,
+                        "chunk_id": "Leave_Policy.pdf_p2_c0",
+                        "file_name": "Leave_Policy.pdf",
+                        "page_number": 2,
+                        "score": 0.92,
+                        "text": "Employees receive 20 days of annual leave.",
+                    }
+                ]
+            },
+        )
+        yield ("token", {"text": "Annual leave "})
+        yield ("token", {"text": "is 20 days [S1]."})
+        yield (
+            "done",
+            {
+                "message_id": "m1",
+                "refused": False,
+                "citations": [
+                    {
+                        "chunk_id": "Leave_Policy.pdf_p2_c0",
+                        "file_name": "Leave_Policy.pdf",
+                        "page_number": 2,
+                    }
+                ],
+                "latency_ms": 120,
+                "cost_usd": 0.0005,
+            },
+        )
+
+    monkeypatch.setattr(app_module, "stream_ask_api", _fake_stream)
 
     def _run_app() -> None:
         from ui.streamlit_app import main

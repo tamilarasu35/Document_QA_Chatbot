@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +112,87 @@ def ask_question_api(
     return dict(_request("POST", f"{base}/ask", json=payload, client=client))
 
 
+def _iter_sse_events(response: httpx.Response) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Parse SSE event/data frames from a streaming httpx response."""
+    event_name = "message"
+    data_lines: list[str] = []
+    for line in response.iter_lines():
+        if line == "":
+            if data_lines:
+                raw_data = "\n".join(data_lines)
+                try:
+                    parsed = json.loads(raw_data)
+                except ValueError:
+                    parsed = {"text": raw_data}
+                yield (event_name, parsed if isinstance(parsed, dict) else {"value": parsed})
+            event_name = "message"
+            data_lines = []
+        elif line.startswith("event:"):
+            event_name = line[6:].strip()
+        elif line.startswith("data:"):
+            data_lines.append(line[5:].strip())
+    if data_lines:
+        raw_data = "\n".join(data_lines)
+        try:
+            parsed = json.loads(raw_data)
+        except ValueError:
+            parsed = {"text": raw_data}
+        yield (event_name, parsed if isinstance(parsed, dict) else {"value": parsed})
+
+
+def stream_ask_api(
+    api_url: str,
+    session_id: str,
+    question: str,
+    file_name: str | None = None,
+    client: httpx.Client | None = None,
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Stream SSE events from POST /ask/stream yielding (event_name, payload)."""
+    base = api_url.rstrip("/")
+    payload: dict[str, Any] = {"session_id": session_id, "question": question}
+    if file_name:
+        payload["file_name"] = file_name
+
+    try:
+        if client is not None:
+            with client.stream("POST", f"{base}/ask/stream", json=payload) as response:
+                response.raise_for_status()
+                yield from _iter_sse_events(response)
+        else:
+            with (
+                httpx.Client(timeout=120.0) as managed_client,
+                managed_client.stream("POST", f"{base}/ask/stream", json=payload) as response,
+            ):
+                response.raise_for_status()
+                yield from _iter_sse_events(response)
+    except httpx.HTTPStatusError as exc:
+        raise ApiClientError(_extract_error_detail(exc.response)) from exc
+    except httpx.RequestError as exc:
+        raise ApiClientError(f"Could not reach API server: {exc}") from exc
+
+
+def fetch_citation_image_api(
+    api_url: str,
+    chunk_id: str,
+    client: httpx.Client | None = None,
+) -> tuple[bytes, str | None]:
+    """Fetch a highlighted citation page PNG from GET /citations/{chunk_id}/image."""
+    base = api_url.rstrip("/")
+    url = f"{base}/citations/{chunk_id}/image"
+    try:
+        if client is not None:
+            response = client.get(url)
+        else:
+            with httpx.Client(timeout=60.0) as managed_client:
+                response = managed_client.get(url)
+        response.raise_for_status()
+        return response.content, response.headers.get("X-Highlight")
+    except httpx.HTTPStatusError as exc:
+        raise ApiClientError(_extract_error_detail(exc.response)) from exc
+    except httpx.RequestError as exc:
+        raise ApiClientError(f"Could not reach API server: {exc}") from exc
+
+
 def submit_feedback_api(
     api_url: str,
     message_id: str,
@@ -146,6 +229,7 @@ def _init_session_state(api_url: str) -> None:
     st.session_state.setdefault("is_loading", False)
     st.session_state.setdefault("confirm_delete_doc_id", None)
     st.session_state.setdefault("feedback_by_message", {})
+    st.session_state.setdefault("citation_preview_by_msg", {})
     if "session_id" not in st.session_state or not st.session_state["session_id"]:
         try:
             st.session_state["session_id"] = create_session_api(api_url)
@@ -237,10 +321,38 @@ def _render_assistant_extras(api_url: str, msg: dict[str, Any], index: int) -> N
     else:
         citations = msg.get("citations") or []
         if citations:
-            chips = "  ".join(
-                f"`{c['file_name']}, p. {c['page_number']}`" for c in citations
-            )
-            st.markdown(f"**Citations:** {chips}")
+            st.markdown("**Citations:**")
+            for c_idx, c in enumerate(citations):
+                label = f"{c['file_name']}, p. {c['page_number']}"
+                chunk_id = c.get("chunk_id")
+                c_left, c_right = st.columns([4, 3])
+                with c_left:
+                    st.markdown(f"`{label}`")
+                with c_right:
+                    if chunk_id and st.button(
+                        "View highlighted page",
+                        key=f"cite_img_{index}_{c_idx}_{chunk_id}",
+                    ):
+                        try:
+                            png_bytes, x_highlight = fetch_citation_image_api(
+                                api_url, str(chunk_id)
+                            )
+                            st.session_state["citation_preview_by_msg"][index] = {
+                                "label": label,
+                                "bytes": png_bytes,
+                                "highlight": x_highlight,
+                            }
+                        except ApiClientError as exc:
+                            st.error(str(exc))
+
+            preview = st.session_state.get("citation_preview_by_msg", {}).get(index)
+            if preview:
+                caption = f"{preview['label']}"
+                if preview.get("highlight") == "approximate":
+                    caption += " (approximate match — exact snippet not located)"
+                elif preview.get("highlight") == "ocr":
+                    caption += " (OCR page: highlight unavailable)"
+                st.image(preview["bytes"], caption=caption, use_container_width=True)
 
     sources = msg.get("sources") or []
     with st.expander("Sources"):
@@ -324,24 +436,60 @@ def main() -> None:
 
         st.session_state["messages"].append({"role": "user", "content": prompt})
         st.session_state["is_loading"] = True
+        stream_state: dict[str, Any] = {
+            "sources": [],
+            "done": None,
+            "error": None,
+            "tokens": [],
+        }
+
+        def _token_generator() -> Iterator[str]:
+            for event_name, payload in stream_ask_api(
+                api_url,
+                session_id=session_id,
+                question=prompt,
+                file_name=selected_file,
+            ):
+                if event_name == "sources":
+                    stream_state["sources"] = payload.get("sources", [])
+                elif event_name == "token":
+                    delta = str(payload.get("text", ""))
+                    if delta:
+                        stream_state["tokens"].append(delta)
+                        yield delta
+                elif event_name == "done":
+                    stream_state["done"] = payload
+                elif event_name == "error":
+                    stream_state["error"] = str(
+                        payload.get("detail", "Streaming failed.")
+                    )
+
         try:
-            with st.spinner("Searching documents..."):
-                response = ask_question_api(
-                    api_url,
-                    session_id=session_id,
-                    question=prompt,
-                    file_name=selected_file,
+            with st.chat_message("assistant"):
+                streamed_text = st.write_stream(_token_generator())
+            if stream_state["error"]:
+                st.error(stream_state["error"])
+            elif stream_state["done"] is not None:
+                done_meta = stream_state["done"]
+                final_answer = (
+                    "I don't know"
+                    if done_meta.get("refused")
+                    else (
+                        str(streamed_text)
+                        if streamed_text
+                        else "".join(stream_state["tokens"])
+                    )
                 )
-            st.session_state["messages"].append(
-                {
-                    "role": "assistant",
-                    "message_id": response["message_id"],
-                    "content": response["answer"],
-                    "refused": response["refused"],
-                    "citations": response.get("citations", []),
-                    "sources": response.get("sources", []),
-                }
-            )
+                st.session_state["messages"].append(
+                    {
+                        "role": "assistant",
+                        "message_id": done_meta["message_id"],
+                        "content": final_answer,
+                        "refused": bool(done_meta.get("refused")),
+                        "citations": done_meta.get("citations", []),
+                        "sources": stream_state["sources"],
+                    }
+                )
         except ApiClientError as exc:
             st.error(str(exc))
         finally:

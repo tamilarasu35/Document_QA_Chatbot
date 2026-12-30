@@ -1,5 +1,7 @@
 """FastAPI application entry point for DocQA."""
 
+import asyncio
+import json
 import logging
 import shutil
 import uuid
@@ -13,13 +15,13 @@ import pandas as pd
 from anthropic import APIError as AnthropicAPIError
 from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from openai import APIError as OpenAIAPIError
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import case, delete, func, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.answer import ask
+from app.answer import ask, stream_ask
 from app.config import get_settings
 from app.db import (
     ChatSession,
@@ -32,6 +34,7 @@ from app.db import (
     get_session,
     init_db,
 )
+from app.highlight import render_highlight_with_status
 from app.ingest import CorruptPdfError, PdfValidationError, file_sha256, index_document
 from app.keyword_index import rebuild_keyword_index
 from app.vector_store import delete_by_file_name, get_collection
@@ -274,6 +277,7 @@ def upload_document(file: Annotated[UploadFile, File()]) -> dict[str, Any]:
             detail="Document indexing is temporarily unavailable due to an upstream embedding or configuration error.",
         )
 
+    _safe_unlink(temp_path)
     return {
         "doc_id": result["doc_id"],
         "file_name": result["file_name"],
@@ -335,7 +339,9 @@ def download_document_file(doc_id: str) -> FileResponse:
             raise HTTPException(status_code=404, detail="Document not found.")
         file_name = doc.file_name
 
-    pdf_path = _find_uploaded_file(Path(settings.upload_dir), file_name)
+    upload_dir = Path(settings.upload_dir)
+    doc_pdf = upload_dir / f"{doc_id}.pdf"
+    pdf_path = doc_pdf if doc_pdf.is_file() else _find_uploaded_file(upload_dir, file_name)
     if pdf_path is None:
         raise HTTPException(status_code=404, detail="PDF file not found on disk.")
 
@@ -344,6 +350,50 @@ def download_document_file(doc_id: str) -> FileResponse:
         media_type="application/pdf",
         headers={"Content-Disposition": f'inline; filename="{file_name}"'},
     )
+
+
+@app.get("/citations/{chunk_id}/image")
+def get_citation_image(chunk_id: str) -> Response:
+    """Return a 150 DPI PNG of the citation page with the chunk snippet highlighted."""
+    with get_session() as session:
+        row = session.execute(
+            select(Chunk, Document, Page)
+            .join(Document, Document.doc_id == Chunk.doc_id)
+            .join(Page, Page.page_id == Chunk.page_id)
+            .where(Chunk.chunk_id == chunk_id)
+        ).first()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Citation chunk not found.")
+        chunk, doc, page = row
+        doc_id = doc.doc_id
+        file_name = doc.file_name
+        page_number = int(page.page_number)
+        snippet = chunk.text
+
+    try:
+        png_bytes, highlight_status = render_highlight_with_status(
+            doc_id,
+            page_number,
+            snippet,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail="Source PDF file is not available for citation rendering.",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    headers = {
+        "file_name": file_name,
+        "page_number": str(page_number),
+    }
+    if highlight_status == "approximate":
+        headers["X-Highlight"] = "approximate"
+    elif highlight_status == "ocr":
+        headers["X-Highlight"] = "ocr"
+
+    return Response(content=png_bytes, media_type="image/png", headers=headers)
 
 
 @app.post("/documents/{doc_id}/reindex")
@@ -356,7 +406,9 @@ def reindex_document(doc_id: str) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail="Document not found.")
         file_name = doc.file_name
 
-    pdf_path = _find_uploaded_file(Path(settings.upload_dir), file_name)
+    upload_dir = Path(settings.upload_dir)
+    doc_pdf = upload_dir / f"{doc_id}.pdf"
+    pdf_path = doc_pdf if doc_pdf.is_file() else _find_uploaded_file(upload_dir, file_name)
     if pdf_path is None:
         raise HTTPException(
             status_code=404,
@@ -429,6 +481,7 @@ def remove_document(doc_id: str) -> dict[str, Any]:
     shutil.rmtree(Path(settings.page_images_dir) / doc_id, ignore_errors=True)
     rebuild_keyword_index()
     upload_dir = Path(settings.upload_dir)
+    _safe_unlink(upload_dir / f"{doc_id}.pdf")
     if upload_dir.exists():
         suffix = f"_{file_name}"
         for stored_file in upload_dir.iterdir():
@@ -497,7 +550,7 @@ def ask_question(body: AskRequest) -> dict[str, Any]:
     resolved_threshold = (
         body.score_threshold
         if body.score_threshold is not None
-        else effective["score_threshold"]
+        else (None if settings.rerank_enabled else effective["score_threshold"])
     )
     resolved_model = effective["model_name"]
 
@@ -609,6 +662,189 @@ def ask_question(body: AskRequest) -> dict[str, Any]:
         "total_tokens": input_tokens + output_tokens,
         "cost_usd": result["cost_usd"],
     }
+
+
+def _sse_event(event_name: str, payload: dict[str, Any]) -> str:
+    """Format a Server-Sent Event frame with JSON payload."""
+    return f"event: {event_name}\ndata: {json.dumps(payload)}\n\n"
+
+
+def _persist_ask_result(
+    session_id: str,
+    question: str,
+    top_k: int,
+    result: dict[str, Any],
+) -> str:
+    """Persist user message, assistant message, query log, and retrievals after completion."""
+    with get_session() as session:
+        user_message = Message(
+            session_id=session_id,
+            role="user",
+            content=question,
+            feedback="none",
+        )
+        assistant_message = Message(
+            session_id=session_id,
+            role="assistant",
+            content=result["answer"],
+            feedback="none",
+        )
+        session.add(user_message)
+        session.add(assistant_message)
+        session.flush()
+
+        query_log = QueryLog(
+            message_id=assistant_message.message_id,
+            question=question,
+            top_k=top_k,
+            best_score=result["best_score"],
+            refused=result["refused"],
+            latency_ms=result["latency_ms"],
+            input_tokens=result["input_tokens"],
+            output_tokens=result["output_tokens"],
+            cost_usd=result["cost_usd"],
+        )
+        session.add(query_log)
+        session.flush()
+
+        sources = result.get("sources") or []
+        candidate_ids = [str(s["chunk_id"]) for s in sources if s.get("chunk_id")]
+        existing_chunk_ids = (
+            set(
+                session.scalars(
+                    select(Chunk.chunk_id).where(Chunk.chunk_id.in_(candidate_ids))
+                ).all()
+            )
+            if candidate_ids
+            else set()
+        )
+
+        for rank, source in enumerate(sources, start=1):
+            chunk_id = source.get("chunk_id")
+            if chunk_id and chunk_id in existing_chunk_ids:
+                session.add(
+                    Retrieval(
+                        query_id=query_log.query_id,
+                        chunk_id=str(chunk_id),
+                        rank=rank,
+                        score=float(source["score"]),
+                    )
+                )
+
+        return assistant_message.message_id
+
+
+@app.post("/ask/stream")
+async def ask_question_stream(body: AskRequest, request: Request) -> StreamingResponse:
+    """Stream RAG sources, token deltas, and final metadata as Server-Sent Events."""
+    settings = get_settings()
+    effective = _current_settings_payload()
+    resolved_top_k = body.top_k if body.top_k is not None else effective["top_k"]
+    resolved_threshold = (
+        body.score_threshold
+        if body.score_threshold is not None
+        else (None if settings.rerank_enabled else effective["score_threshold"])
+    )
+    resolved_model = effective["model_name"]
+    excerpt_limit = settings.source_excerpt_chars
+
+    with get_session() as session:
+        chat_session = session.get(ChatSession, body.session_id)
+        if chat_session is None:
+            raise HTTPException(status_code=404, detail="Chat session not found.")
+
+    async def _event_stream() -> AsyncIterator[str]:
+        stream_gen = stream_ask(
+            body.question,
+            file_name=body.file_name,
+            k=resolved_top_k,
+            score_threshold=resolved_threshold,
+            model_name=resolved_model,
+        )
+        try:
+            for event_name, payload in stream_gen:
+                if await request.is_disconnected():
+                    logger.info(
+                        "Client disconnected during /ask/stream (session_id=%s); aborting without saving partial answer.",
+                        body.session_id,
+                    )
+                    stream_gen.close()
+                    return
+
+                if event_name == "sources":
+                    formatted_sources = [
+                        {
+                            "rank": idx,
+                            "file_name": s["file_name"],
+                            "page_number": s["page_number"],
+                            "chunk_id": s.get("chunk_id"),
+                            "score": s["score"],
+                            "text": str(s["text"])[:excerpt_limit],
+                        }
+                        for idx, s in enumerate(payload, start=1)
+                    ]
+                    yield _sse_event("sources", {"sources": formatted_sources})
+                elif event_name == "token":
+                    yield _sse_event("token", {"text": payload})
+                elif event_name == "done":
+                    message_id = _persist_ask_result(
+                        body.session_id,
+                        body.question,
+                        resolved_top_k,
+                        payload,
+                    )
+                    citations = [
+                        {
+                            "chunk_id": c.get("chunk_id"),
+                            "file_name": c["file_name"],
+                            "page_number": c["page_number"],
+                        }
+                        for c in payload.get("citations", [])
+                    ]
+                    yield _sse_event(
+                        "done",
+                        {
+                            "message_id": message_id,
+                            "refused": bool(payload["refused"]),
+                            "citations": citations,
+                            "latency_ms": int(payload["latency_ms"]),
+                            "cost_usd": float(payload["cost_usd"]),
+                        },
+                    )
+        except (asyncio.CancelledError, GeneratorExit):
+            logger.info(
+                "Stream cancelled/closed during /ask/stream (session_id=%s); partial answer not saved.",
+                body.session_id,
+            )
+            stream_gen.close()
+            raise
+        except (ValueError, AnthropicAPIError, OpenAIAPIError, httpx.HTTPError) as exc:
+            logger.warning("Upstream error during /ask/stream: %s", exc)
+            stream_gen.close()
+            yield _sse_event(
+                "error",
+                {
+                    "detail": "Question answering stream is temporarily unavailable due to an upstream API or configuration error."
+                },
+            )
+        except Exception:
+            logger.exception("Unexpected error during /ask/stream")
+            stream_gen.close()
+            yield _sse_event(
+                "error",
+                {"detail": "An unexpected error occurred while streaming the answer."},
+            )
+        finally:
+            stream_gen.close()
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.post("/messages/{message_id}/feedback")
