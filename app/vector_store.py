@@ -10,6 +10,7 @@ from chromadb.api.models.Collection import Collection
 from app.config import get_settings
 
 _CHROMA_LOCK = threading.Lock()
+_CLIENTS: dict[str, Any] = {}
 
 
 def get_collection(
@@ -21,8 +22,12 @@ def get_collection(
     resolved_dir = Path(settings.chroma_dir if persist_dir is None else persist_dir)
     resolved_dir.mkdir(parents=True, exist_ok=True)
     resolved_name = settings.chroma_collection if collection_name is None else collection_name
+    client_key = str(resolved_dir.resolve())
 
-    client = chromadb.PersistentClient(path=str(resolved_dir))
+    client = _CLIENTS.get(client_key)
+    if client is None:
+        client = chromadb.PersistentClient(path=client_key)
+        _CLIENTS[client_key] = client
     return client.get_or_create_collection(
         name=resolved_name,
         metadata={"hnsw:space": "cosine"},

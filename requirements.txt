@@ -14,3 +14,4 @@ httpx
 python-multipart
 pytesseract
 pillow
+rank-bm25

@@ -1,4 +1,7 @@
-chunk_size_tokens,total_questions,answerable_questions,unanswerable_questions,hit_rate_at_5,refusal_accuracy,avg_latency_ms,avg_cost_usd,avg_top_score,faithfulness_rate
-300,20,15,5,1.0,0.95,2883.5,0.000283,0.6606,
-500,20,15,5,1.0,0.9,3074.8,0.000392,0.6509,
-800,20,15,5,1.0,0.95,3595.65,0.000492,0.6441,
+retrieval_mode,chunk_size_tokens,total_questions,answerable_questions,unanswerable_questions,hit_rate_at_5,refusal_accuracy,avg_latency_ms,avg_cost_usd,avg_top_score,faithfulness_rate
+vector,300,20,15,5,1.0,1.0,4425.3,0.000282,0.6606,
+vector,500,20,15,5,1.0,1.0,4525.4,0.000391,0.6509,
+vector,800,20,15,5,1.0,1.0,3582.1,0.000491,0.6441,
+hybrid,300,20,15,5,1.0,0.95,3822.3,0.000283,0.6606,
+hybrid,500,20,15,5,1.0,1.0,3728.2,0.000406,0.6509,
+hybrid,800,20,15,5,1.0,0.95,4933.75,0.000491,0.6441,

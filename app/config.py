@@ -79,6 +79,12 @@ class Settings:
     ocr_min_confidence: float
     tesseract_cmd: str
     page_images_dir: str
+    retrieval_mode: str
+    rerank_enabled: bool
+    rerank_model: str
+    rerank_threshold: float
+    rrf_k: int
+    candidate_k: int
 
 
 def get_settings() -> Settings:
@@ -133,6 +139,12 @@ def get_settings() -> Settings:
         ocr_min_confidence=_get_float("OCR_MIN_CONFIDENCE", 60.0),
         tesseract_cmd=_get_str("TESSERACT_CMD", ""),
         page_images_dir=_get_str("PAGE_IMAGES_DIR", "data/page_images"),
+        retrieval_mode=_get_str("RETRIEVAL_MODE", "hybrid").strip().lower(),
+        rerank_enabled=_get_bool("RERANK_ENABLED", False),
+        rerank_model=_get_str("RERANK_MODEL", "BAAI/bge-reranker-v2-m3"),
+        rerank_threshold=_get_float("RERANK_THRESHOLD", 0.0),
+        rrf_k=_get_int("RRF_K", 60),
+        candidate_k=_get_int("CANDIDATE_K", 20),
     )
 
 

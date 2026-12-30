@@ -14,6 +14,7 @@ from sqlalchemy import delete, func, select
 from app import embeddings
 from app.config import get_settings
 from app.db import Chunk, Document, Page, delete_documents_by_file_name, get_session
+from app.keyword_index import rebuild_keyword_index
 from app.ocr import OcrUnavailableError, ocr_page, render_page_image
 from app.vector_store import add_chunks, delete_by_file_name
 
@@ -360,13 +361,16 @@ def index_document(
             db_doc.status = "ready"
             db_doc.error_message = "; ".join(ocr_errors) if ocr_errors else None
             session.flush()
-            return _document_to_dict(
+            result_dict = _document_to_dict(
                 db_doc,
                 chunk_count=len(chunks),
                 duplicate=False,
                 ocr_pages_count=ocr_pages_count,
                 low_confidence_pages_count=low_confidence_pages_count,
             )
+        if database_url is None or database_url == settings.database_url:
+            rebuild_keyword_index(database_url)
+        return result_dict
     except Exception as exc:
         logger.exception("Failed to index document '%s' (doc_id=%s)", file_name, doc_id)
         with get_session(database_url) as session:
@@ -402,6 +406,8 @@ def delete_document(
     )
     for did in doc_ids:
         shutil.rmtree(Path(settings.page_images_dir) / did, ignore_errors=True)
+    if database_url is None or database_url == settings.database_url:
+        rebuild_keyword_index(database_url)
     return {
         "vectors_deleted": vectors_deleted,
         "documents_deleted": documents_deleted,

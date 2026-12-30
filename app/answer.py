@@ -136,6 +136,7 @@ def ask(
     *,
     k: int | None = None,
     score_threshold: float | None = None,
+    mode: str | None = None,
     model_name: str | None = None,
     retrieve_fn: Callable[..., list[dict[str, Any]]] | None = None,
     client: Any | None = None,
@@ -147,14 +148,19 @@ def ask(
     start_time = time.perf_counter()
     settings = get_settings()
     resolved_k = settings.top_k if k is None else k
-    resolved_threshold = (
-        settings.score_threshold if score_threshold is None else score_threshold
-    )
+    if score_threshold is not None:
+        resolved_threshold = score_threshold
+    elif settings.rerank_enabled:
+        resolved_threshold = settings.rerank_threshold
+    else:
+        resolved_threshold = settings.score_threshold
 
     if retrieve_fn is not None:
         hits = retrieve_fn(question, k=resolved_k, file_name=file_name)
     else:
         extra_kwargs: dict[str, Any] = {}
+        if mode is not None:
+            extra_kwargs["mode"] = mode
         if embed_fn is not None:
             extra_kwargs["embed_fn"] = embed_fn
         if persist_dir is not None:

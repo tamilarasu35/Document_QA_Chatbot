@@ -33,6 +33,7 @@ from app.answer import _call_gemini_generate, _resolve_llm_provider, ask, build_
 from app.config import get_settings
 from app.embeddings import embed_texts
 from app.ingest import chunk_pages, extract_pages
+from app.keyword_index import KeywordIndex
 from app.retrieve import retrieve
 from app.vector_store import add_chunks
 
@@ -303,6 +304,7 @@ def run_evaluation(
     samples_dir: str | Path | None = None,
     output_dir: str | Path | None = None,
     *,
+    retrieval_mode: str | None = None,
     use_judge: bool = False,
     embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
     llm_client: Any | None = None,
@@ -311,6 +313,13 @@ def run_evaluation(
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Run chunk-size evaluation across sample PDFs and write detailed/summary CSVs."""
     settings = get_settings()
+    resolved_mode = (
+        settings.retrieval_mode if retrieval_mode is None else retrieval_mode
+    ).strip().lower()
+    if resolved_mode not in {"vector", "hybrid"}:
+        raise ValueError(
+            f"Unsupported retrieval mode '{resolved_mode}'. Use 'vector' or 'hybrid'."
+        )
     resolved_questions = Path(
         settings.eval_questions_path if questions_path is None else questions_path
     )
@@ -362,15 +371,18 @@ def run_evaluation(
                     persist_dir=tmp_chroma,
                     collection_name=collection_name,
                 )
+            kw_index = KeywordIndex(all_chunks)
 
             run_rows: list[dict[str, Any]] = []
             for q in questions:
                 hits = retrieve(
                     q["question"],
                     k=eval_top_k,
+                    mode=resolved_mode,
                     embed_fn=lambda texts, _m=q_vec_map: [_m[t] for t in texts],
                     persist_dir=tmp_chroma,
                     collection_name=collection_name,
+                    keyword_index=kw_index,
                 )
                 result = ask(
                     q["question"],
@@ -402,6 +414,7 @@ def run_evaluation(
                         )
 
                 row = {
+                    "retrieval_mode": resolved_mode,
                     "chunk_size_tokens": chunk_tokens,
                     "chunk_size_chars": chunk_chars,
                     "chunk_overlap_chars": overlap_chars,
@@ -422,15 +435,35 @@ def run_evaluation(
                 run_rows.append(row)
                 detailed_rows.append(row)
 
-            summary = compute_summary_metrics(run_rows, chunk_tokens)
+            summary = {"retrieval_mode": resolved_mode, **compute_summary_metrics(run_rows, chunk_tokens)}
             summary_rows.append(summary)
             _log_eval_to_db(resolved_db_url, questions, summary, run_rows, eval_top_k)
 
     resolved_output.mkdir(parents=True, exist_ok=True)
     detailed_df = pd.DataFrame(detailed_rows)
     summary_df = pd.DataFrame(summary_rows)
-    detailed_df.to_csv(resolved_output / "results_detailed.csv", index=False)
-    summary_df.to_csv(resolved_output / "results_summary.csv", index=False)
+
+    detailed_path = resolved_output / "results_detailed.csv"
+    summary_path = resolved_output / "results_summary.csv"
+    if detailed_path.exists():
+        try:
+            existing_detailed = pd.read_csv(detailed_path)
+            if "retrieval_mode" in existing_detailed.columns:
+                kept = existing_detailed[existing_detailed["retrieval_mode"] != resolved_mode]
+                detailed_df = pd.concat([kept, detailed_df], ignore_index=True)
+        except (OSError, ValueError):
+            pass
+    if summary_path.exists():
+        try:
+            existing_summary = pd.read_csv(summary_path)
+            if "retrieval_mode" in existing_summary.columns:
+                kept = existing_summary[existing_summary["retrieval_mode"] != resolved_mode]
+                summary_df = pd.concat([kept, summary_df], ignore_index=True)
+        except (OSError, ValueError):
+            pass
+
+    detailed_df.to_csv(detailed_path, index=False)
+    summary_df.to_csv(summary_path, index=False)
     return detailed_df, summary_df
 
 
@@ -456,6 +489,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Directory to write results_detailed.csv and results_summary.csv.",
     )
     parser.add_argument(
+        "--retrieval",
+        choices=["vector", "hybrid"],
+        default=settings.retrieval_mode,
+        help="Retrieval mode to evaluate (vector or hybrid).",
+    )
+    parser.add_argument(
         "--judge",
         action="store_true",
         help="Use Claude to judge answer faithfulness against cited sources (off by default).",
@@ -471,10 +510,16 @@ def main(argv: list[str] | None = None) -> int:
         questions_path=args.questions,
         samples_dir=args.samples_dir,
         output_dir=args.output_dir,
+        retrieval_mode=args.retrieval,
         use_judge=args.judge,
     )
     print("\nEvaluation Summary:")
     print(summary_df.to_string(index=False))
+    if not summary_df.empty and "retrieval_mode" in summary_df.columns:
+        print("\nhit@5 by retrieval mode:")
+        for mode_name, group in summary_df.groupby("retrieval_mode", sort=False):
+            mean_hit = float(group["hit_rate_at_5"].mean())
+            print(f"  {mode_name}: avg_hit@5={mean_hit:.4f}")
     return 0
 
 

@@ -33,6 +33,7 @@ from app.db import (
     init_db,
 )
 from app.ingest import CorruptPdfError, PdfValidationError, file_sha256, index_document
+from app.keyword_index import rebuild_keyword_index
 from app.vector_store import delete_by_file_name, get_collection
 from eval.run_eval import run_evaluation
 
@@ -102,6 +103,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
     init_db()
+    rebuild_keyword_index()
     yield
 
 
@@ -425,6 +427,7 @@ def remove_document(doc_id: str) -> dict[str, Any]:
         session.delete(doc)
 
     shutil.rmtree(Path(settings.page_images_dir) / doc_id, ignore_errors=True)
+    rebuild_keyword_index()
     upload_dir = Path(settings.upload_dir)
     if upload_dir.exists():
         suffix = f"_{file_name}"
