@@ -394,6 +394,63 @@ def fetch_question_set_api(
     )
 
 
+def fetch_document_evaluation_api(
+    api_url: str,
+    doc_id: str,
+    token: str | None = None,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Fetch processing trace, page stats, and consistency from GET /documents/{doc_id}/evaluation."""
+    base = api_url.rstrip("/")
+    return dict(
+        _request(
+            "GET",
+            f"{base}/documents/{doc_id}/evaluation",
+            headers=_auth_headers(token),
+            client=client,
+        )
+    )
+
+
+def fetch_document_queries_api(
+    api_url: str,
+    doc_id: str,
+    *,
+    limit: int = 20,
+    token: str | None = None,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Fetch recent query traces from GET /documents/{doc_id}/queries."""
+    base = api_url.rstrip("/")
+    return dict(
+        _request(
+            "GET",
+            f"{base}/documents/{doc_id}/queries",
+            params={"limit": limit},
+            headers=_auth_headers(token),
+            client=client,
+        )
+    )
+
+
+def fetch_query_trace_api(
+    api_url: str,
+    trace_id: str,
+    token: str | None = None,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Fetch one full query trace from GET /queries/{trace_id}."""
+    base = api_url.rstrip("/")
+    return dict(
+        _request(
+            "GET",
+            f"{base}/queries/{trace_id}",
+            headers=_auth_headers(token),
+            client=client,
+        )
+    )
+
+
 def format_questions_markdown(file_name: str, questions: list[dict[str, Any]]) -> str:
     """Format generated study questions as a downloadable Markdown document."""
     lines = [f"# Study Questions — {file_name}", ""]
@@ -782,6 +839,152 @@ def _render_study_view(api_url: str, token: str, documents: list[dict[str, Any]]
                         st.error(str(exc))
 
 
+def _render_evaluation_view(
+    api_url: str,
+    token: str,
+    documents: list[dict[str, Any]],
+) -> None:
+    """Render per-document ingestion timeline, pages table, consistency check, and query traces."""
+    import pandas as pd
+
+    if not documents:
+        st.info("Upload a PDF in the sidebar first to inspect its processing trace.")
+        return
+
+    doc_labels = {
+        str(d["doc_id"]): f"{d['file_name']} ({d['status']})" for d in documents
+    }
+    selected_doc_id = st.selectbox(
+        "Document",
+        options=list(doc_labels.keys()),
+        format_func=lambda did: doc_labels[did],
+        key="eval_doc_id",
+    )
+
+    try:
+        eval_data = fetch_document_evaluation_api(api_url, selected_doc_id, token=token)
+        queries_data = fetch_document_queries_api(api_url, selected_doc_id, limit=20, token=token)
+    except ApiClientError as exc:
+        st.error(str(exc))
+        return
+
+    totals = eval_data.get("totals") or queries_data.get("totals") or {}
+    m1, m2, m3 = st.columns(3)
+    with m1:
+        st.metric("Total cost", f"${float(totals.get('total_cost_usd', 0.0)):.6f}")
+    with m2:
+        st.metric("Total queries", int(totals.get("total_queries", 0)))
+    with m3:
+        st.metric("Avg latency", f"{float(totals.get('avg_latency_ms', 0.0)):.0f} ms")
+
+    consistency = eval_data.get("consistency") or {}
+    chroma_n = int(consistency.get("chroma", 0))
+    sqlite_n = int(consistency.get("sqlite", 0))
+    if consistency.get("match"):
+        st.success(f"Consistency check passed: Chroma ({chroma_n}) == SQLite ({sqlite_n}) chunks.")
+    else:
+        st.warning(
+            f"Consistency mismatch detected: Chroma has {chroma_n} chunks vs SQLite has {sqlite_n} chunks."
+        )
+
+    st.subheader("Ingestion Stage Timeline")
+    status_icons = {
+        "ok": "🟢",
+        "skipped": "⚪",
+        "warning": "🟡",
+        "failed": "🔴",
+    }
+    stages = eval_data.get("stages") or []
+    if not stages:
+        st.caption("No ingestion trace events recorded for this document.")
+    else:
+        for ev in stages:
+            icon = status_icons.get(str(ev.get("status", "")).lower(), "⚪")
+            stage_name = str(ev.get("stage", "")).upper()
+            duration = int(ev.get("duration_ms", 0))
+            detail_str = ", ".join(
+                f"{k}={v}" for k, v in (ev.get("detail") or {}).items()
+            )
+            st.markdown(f"{icon} **{stage_name}** (`{ev.get('status')}`, {duration} ms) — {detail_str}")
+
+    st.subheader("Pages")
+    pages = eval_data.get("pages") or []
+    if not pages:
+        st.caption("No page rows recorded.")
+    else:
+        pages_df = pd.DataFrame(
+            [
+                {
+                    "page": p["page_number"],
+                    "chars": p["char_count"],
+                    "ocr_used": p["ocr_used"],
+                    "confidence": p["ocr_confidence"],
+                    "chunks": p["chunk_count"],
+                    "low_confidence": p.get("low_confidence", False),
+                }
+                for p in pages
+            ]
+        )
+
+        def _highlight_low_conf(row: Any) -> list[str]:
+            color = "background-color: #FEF6E6" if row.get("low_confidence") else ""
+            return [color] * len(row)
+
+        st.dataframe(
+            pages_df.style.apply(_highlight_low_conf, axis=1),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    st.subheader("Query Trace")
+    traces = queries_data.get("traces") or []
+    if not traces:
+        st.caption("No queries recorded for this document yet.")
+    else:
+        trace_df = pd.DataFrame(
+            [
+                {
+                    "time": str(t.get("created_at", ""))[:19].replace("T", " "),
+                    "question": t.get("question", ""),
+                    "route": t.get("route_used", ""),
+                    "refused": t.get("refused", False),
+                    "refusal_reason": t.get("refusal_reason") or "",
+                    "top_score": t.get("top_score"),
+                    "latency_ms": t.get("latency_ms", 0),
+                    "cost_usd": round(float(t.get("cost_usd", 0.0)), 6),
+                }
+                for t in traces
+            ]
+        )
+        st.dataframe(trace_df, use_container_width=True, hide_index=True)
+
+        trace_labels = {
+            str(t["trace_id"]): f"{str(t.get('created_at', ''))[:19]} | {str(t.get('question', ''))[:60]}"
+            for t in traces
+        }
+        chosen_trace_id = st.selectbox(
+            "Inspect query trace hits",
+            options=list(trace_labels.keys()),
+            format_func=lambda tid: trace_labels[tid],
+            key="eval_trace_id",
+        )
+        try:
+            full_trace = fetch_query_trace_api(api_url, chosen_trace_id, token=token)
+            hits = full_trace.get("retrieval") or []
+            if not hits:
+                st.caption("No retrieved hits recorded for this query.")
+            else:
+                for idx, h in enumerate(hits, start=1):
+                    st.markdown(
+                        f"**#{idx} {h.get('file_name')} p.{h.get('page_number')}** — "
+                        f"score: `{h.get('score')}` | vector: `{h.get('vector_score')}` | "
+                        f"bm25: `{h.get('bm25_score')}` | rerank: `{h.get('rerank_score')}`"
+                    )
+                    st.caption(str(h.get("text", "")))
+        except ApiClientError as exc:
+            st.error(str(exc))
+
+
 def main() -> None:
     """Run the Streamlit DocQA application."""
     st.set_page_config(page_title="DocQA - Document Q&A with Citations")
@@ -800,12 +1003,15 @@ def main() -> None:
 
     mode = st.radio(
         "Workspace",
-        options=["Chat", "Study"],
+        options=["Chat", "Study", "Evaluation"],
         horizontal=True,
         label_visibility="collapsed",
     )
     if mode == "Study":
         _render_study_view(api_url, token, documents)
+        return
+    if mode == "Evaluation":
+        _render_evaluation_view(api_url, token, documents)
         return
 
     ready_files = [

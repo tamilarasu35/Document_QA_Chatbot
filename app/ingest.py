@@ -1,9 +1,12 @@
 """PDF extraction, chunking, and ingestion pipeline."""
 
 import hashlib
+import json
 import logging
+import math
 import shutil
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -13,10 +16,17 @@ from sqlalchemy import delete, func, select
 
 from app import embeddings
 from app.config import get_settings
-from app.db import Chunk, Document, Page, delete_documents_by_file_name, get_session
+from app.db import (
+    Chunk,
+    Document,
+    IngestionEvent,
+    Page,
+    delete_documents_by_file_name,
+    get_session,
+)
 from app.keyword_index import rebuild_keyword_index
 from app.ocr import OcrUnavailableError, ocr_page, render_page_image
-from app.vector_store import add_chunks, delete_by_file_name
+from app.vector_store import add_chunks, delete_by_file_name, get_collection
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +193,44 @@ def _document_to_dict(
     }
 
 
+def count_chroma_chunks(
+    chunk_ids: list[str],
+    *,
+    persist_dir: str | Path | None = None,
+    collection_name: str | None = None,
+) -> int:
+    """Count how many of the given chunk IDs currently exist in ChromaDB."""
+    if not chunk_ids:
+        return 0
+    collection = get_collection(persist_dir=persist_dir, collection_name=collection_name)
+    found = collection.get(ids=chunk_ids, include=[]) or {}
+    return len(found.get("ids") or [])
+
+
+def _make_event_record(
+    *,
+    doc_id: str,
+    user_id: str | None,
+    stage: str,
+    status: str,
+    detail: dict[str, Any],
+    started_at: datetime,
+    ended_at: datetime,
+) -> IngestionEvent:
+    """Create an IngestionEvent ORM object with computed duration_ms."""
+    duration_ms = max(0, int((ended_at - started_at).total_seconds() * 1000))
+    return IngestionEvent(
+        doc_id=doc_id,
+        user_id=user_id,
+        stage=stage,
+        status=status,
+        detail_json=json.dumps(detail),
+        started_at=started_at,
+        ended_at=ended_at,
+        duration_ms=duration_ms,
+    )
+
+
 def index_document(
     path: str | Path,
     file_name: str,
@@ -304,6 +352,11 @@ def index_document(
 
     try:
         settings = get_settings()
+        events_to_save: list[IngestionEvent] = []
+        size_kb = max(1, (size_bytes + 1023) // 1024) if size_bytes > 0 else 0
+
+        # Stage 1: upload
+        t_upload_start = datetime.now(UTC)
         stored_uploads_dir = Path(
             settings.upload_dir if upload_dir is None else upload_dir
         )
@@ -314,6 +367,35 @@ def index_document(
             if cleanup_source:
                 file_path.unlink(missing_ok=True)
             file_path = stored_pdf_path
+        t_upload_end = datetime.now(UTC)
+        events_to_save.append(
+            _make_event_record(
+                doc_id=doc_id,
+                user_id=user_id,
+                stage="upload",
+                status="ok",
+                detail={"file_name": file_name, "size_kb": size_kb, "sha256": sha[:12]},
+                started_at=t_upload_start,
+                ended_at=t_upload_end,
+            )
+        )
+
+        # Stage 2: validate
+        t_val_start = datetime.now(UTC)
+        with pymupdf.open(str(file_path)) as pdf_check:
+            val_page_count = pdf_check.page_count
+        t_val_end = datetime.now(UTC)
+        events_to_save.append(
+            _make_event_record(
+                doc_id=doc_id,
+                user_id=user_id,
+                stage="validate",
+                status="ok",
+                detail={"is_pdf": True, "encrypted": False, "page_count": val_page_count},
+                started_at=t_val_start,
+                ended_at=t_val_end,
+            )
+        )
 
         renderer = render_page_image if render_page_fn is None else render_page_fn
         recognizer = ocr_page if ocr_fn is None else ocr_fn
@@ -321,7 +403,31 @@ def index_document(
             settings.page_images_dir if page_images_dir is None else page_images_dir
         )
 
+        # Stage 3: extract
+        t_ext_start = datetime.now(UTC)
         pages = extract_pages(file_path, file_name)
+        t_ext_end = datetime.now(UTC)
+        pages_with_text = sum(1 for p in pages if not p.get("needs_ocr"))
+        pages_empty = sum(1 for p in pages if p.get("needs_ocr"))
+        chars_total = sum(int(p.get("char_count", 0)) for p in pages)
+        events_to_save.append(
+            _make_event_record(
+                doc_id=doc_id,
+                user_id=user_id,
+                stage="extract",
+                status="ok",
+                detail={
+                    "pages_with_text": pages_with_text,
+                    "pages_empty": pages_empty,
+                    "chars_total": chars_total,
+                },
+                started_at=t_ext_start,
+                ended_at=t_ext_end,
+            )
+        )
+
+        # Stage 4: ocr
+        t_ocr_start = datetime.now(UTC)
         ocr_errors: list[str] = []
 
         for page_data in pages:
@@ -355,17 +461,129 @@ def index_document(
                 page_data["ocr_used"] = False
                 page_data["ocr_error"] = reason
                 ocr_errors.append(f"Page {page_num}: {reason}")
+        t_ocr_end = datetime.now(UTC)
 
-        chunks = chunk_pages(pages, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+        ocr_used_pages = [p for p in pages if p.get("ocr_used")]
+        low_conf_pages = [int(p["page_number"]) for p in pages if p.get("low_confidence")]
+        mean_ocr_conf = (
+            round(
+                sum(float(p["ocr_confidence"]) for p in ocr_used_pages) / len(ocr_used_pages),
+                2,
+            )
+            if ocr_used_pages
+            else None
+        )
+        if not settings.ocr_enabled:
+            ocr_stage_status = "skipped"
+            ocr_detail: dict[str, Any] = {
+                "status": "skipped",
+                "pages_ocr_used": 0,
+                "mean_confidence": None,
+                "low_confidence_pages": [],
+            }
+        else:
+            ocr_stage_status = "warning" if (ocr_errors or low_conf_pages) else "ok"
+            ocr_detail = {
+                "pages_ocr_used": len(ocr_used_pages),
+                "mean_confidence": mean_ocr_conf,
+                "low_confidence_pages": low_conf_pages,
+            }
+        events_to_save.append(
+            _make_event_record(
+                doc_id=doc_id,
+                user_id=user_id,
+                stage="ocr",
+                status=ocr_stage_status,
+                detail=ocr_detail,
+                started_at=t_ocr_start,
+                ended_at=t_ocr_end,
+            )
+        )
+
+        # Stage 5: chunk
+        t_chunk_start = datetime.now(UTC)
+        resolved_chunk_size = settings.chunk_size if chunk_size is None else chunk_size
+        resolved_chunk_overlap = (
+            settings.chunk_overlap if chunk_overlap is None else chunk_overlap
+        )
+        chunks = chunk_pages(
+            pages,
+            chunk_size=resolved_chunk_size,
+            chunk_overlap=resolved_chunk_overlap,
+        )
         if user_id is not None:
             for chunk in chunks:
                 chunk["chunk_id"] = (
                     f"{doc_id}_p{chunk['page_number']}_c{chunk['chunk_index']}"
                 )
                 chunk["user_id"] = str(user_id)
+        t_chunk_end = datetime.now(UTC)
+        avg_chunk_chars = (
+            round(sum(len(c["text"]) for c in chunks) / len(chunks), 1)
+            if chunks
+            else 0.0
+        )
+        pages_skipped = sum(
+            1 for p in pages if p.get("needs_ocr") and not p.get("ocr_used")
+        )
+        events_to_save.append(
+            _make_event_record(
+                doc_id=doc_id,
+                user_id=user_id,
+                stage="chunk",
+                status="ok",
+                detail={
+                    "chunk_count": len(chunks),
+                    "avg_chunk_chars": avg_chunk_chars,
+                    "chunk_size": resolved_chunk_size,
+                    "chunk_overlap": resolved_chunk_overlap,
+                    "pages_skipped": pages_skipped,
+                },
+                started_at=t_chunk_start,
+                ended_at=t_chunk_end,
+            )
+        )
+
+        # Stage 6: embed
+        t_embed_start = datetime.now(UTC)
         embedder = embeddings.embed_texts if embed_fn is None else embed_fn
         vectors = embedder([c["text"] for c in chunks]) if chunks else []
+        t_embed_end = datetime.now(UTC)
+        embed_duration_ms = max(0, int((t_embed_end - t_embed_start).total_seconds() * 1000))
+        batch_count = (
+            math.ceil(len(chunks) / max(1, settings.embedding_batch_size))
+            if chunks
+            else 0
+        )
+        emb_model_name = (
+            settings.gemini_embedding_model
+            if settings.embedding_provider.strip().lower() == "gemini"
+            else (
+                settings.local_embedding_model
+                if settings.embedding_provider.strip().lower() == "local"
+                else settings.embedding_model
+            )
+        )
+        events_to_save.append(
+            _make_event_record(
+                doc_id=doc_id,
+                user_id=user_id,
+                stage="embed",
+                status="ok",
+                detail={
+                    "embedding_model": emb_model_name,
+                    "batch_count": batch_count,
+                    "embedding_api_calls": batch_count,
+                    "duration_ms": embed_duration_ms,
+                    "estimated_cost_usd": 0.0,
+                },
+                started_at=t_embed_start,
+                ended_at=t_embed_end,
+            )
+        )
 
+        # Stage 7: index
+        t_idx_start = datetime.now(UTC)
         if chunks:
             add_chunks(
                 chunks,
@@ -374,10 +592,36 @@ def index_document(
                 persist_dir=chroma_dir,
                 collection_name=collection_name,
             )
+        chunk_ids_list = [str(c["chunk_id"]) for c in chunks]
+        chroma_count = count_chroma_chunks(
+            chunk_ids_list,
+            persist_dir=chroma_dir,
+            collection_name=collection_name,
+        )
+        sqlite_chunk_count = len(chunks)
+        counts_match = chroma_count == sqlite_chunk_count
+        t_idx_end = datetime.now(UTC)
+        events_to_save.append(
+            _make_event_record(
+                doc_id=doc_id,
+                user_id=user_id,
+                stage="index",
+                status="ok" if counts_match else "warning",
+                detail={
+                    "chroma_count": chroma_count,
+                    "sqlite_chunk_count": sqlite_chunk_count,
+                    "match": counts_match,
+                },
+                started_at=t_idx_start,
+                ended_at=t_idx_end,
+            )
+        )
 
         with get_session(database_url) as session:
             db_doc = session.get(Document, doc_id)
             assert db_doc is not None
+
+            session.execute(delete(IngestionEvent).where(IngestionEvent.doc_id == doc_id))
 
             page_id_by_number: dict[int, int] = {}
             for page_data in pages:
@@ -418,6 +662,27 @@ def index_document(
             db_doc.page_count = len(pages)
             db_doc.status = "ready"
             db_doc.error_message = "; ".join(ocr_errors) if ocr_errors else None
+
+            # Stage 8: ready
+            t_ready = datetime.now(UTC)
+            events_to_save.append(
+                _make_event_record(
+                    doc_id=doc_id,
+                    user_id=user_id,
+                    stage="ready",
+                    status="ok",
+                    detail={
+                        "status": "ready",
+                        "page_count": len(pages),
+                        "chunk_count": len(chunks),
+                    },
+                    started_at=t_ready,
+                    ended_at=t_ready,
+                )
+            )
+            for ev in events_to_save:
+                session.add(ev)
+
             session.flush()
             result_dict = _document_to_dict(
                 db_doc,
@@ -436,6 +701,18 @@ def index_document(
             assert db_doc is not None
             db_doc.status = "failed"
             db_doc.error_message = str(exc)
+            t_fail = datetime.now(UTC)
+            session.add(
+                _make_event_record(
+                    doc_id=doc_id,
+                    user_id=user_id,
+                    stage="ready",
+                    status="failed",
+                    detail={"status": "failed", "error": str(exc)},
+                    started_at=t_fail,
+                    ended_at=t_fail,
+                )
+            )
             session.flush()
             return _document_to_dict(db_doc, chunk_count=0, duplicate=False)
 

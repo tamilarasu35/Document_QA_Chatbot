@@ -291,6 +291,69 @@ class GeneratedQuestion(Base):
     )
 
 
+class IngestionEvent(Base):
+    """Per-stage processing trace recorded during document ingestion."""
+
+    __tablename__ = "ingestion_events"
+
+    event_id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    doc_id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False),
+        ForeignKey("documents.doc_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    user_id: Mapped[str | None] = mapped_column(
+        Uuid(as_uuid=False),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    stage: Mapped[str] = mapped_column(String(30), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    detail_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    ended_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class QueryTrace(Base):
+    """Full execution and retrieval trace for each /ask query."""
+
+    __tablename__ = "query_traces"
+
+    trace_id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    user_id: Mapped[str | None] = mapped_column(
+        Uuid(as_uuid=False),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    doc_ids_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    route_used: Mapped[str] = mapped_column(String(20), nullable=False, default="qa")
+    intent: Mapped[str] = mapped_column(String(20), nullable=False, default="qa")
+    retrieval_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    refused: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    refusal_reason: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    answer_chars: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+
+
 class Retrieval(Base):
     """Retrieved chunk rank and score for a query log entry."""
 

@@ -223,6 +223,7 @@ def ask(
         return {
             "answer": "I don't know",
             "refused": True,
+            "refusal_reason": "no_hits" if not hits else "below_threshold",
             "citations": [],
             "sources": hits,
             "best_score": best_score,
@@ -231,6 +232,7 @@ def ask(
             "output_tokens": 0,
             "cost_usd": 0.0,
             "route_used": "qa",
+            "intent": "qa",
             "cached": False,
             "batches_used": 0,
         }
@@ -292,6 +294,7 @@ def ask(
         return {
             "answer": "I don't know",
             "refused": True,
+            "refusal_reason": "model_refused",
             "citations": [],
             "sources": hits,
             "best_score": best_score,
@@ -300,6 +303,7 @@ def ask(
             "output_tokens": output_tokens,
             "cost_usd": cost_usd,
             "route_used": "qa",
+            "intent": "qa",
             "cached": False,
             "batches_used": 0,
         }
@@ -319,6 +323,7 @@ def ask(
         return {
             "answer": "I don't know",
             "refused": True,
+            "refusal_reason": "no_valid_citations",
             "citations": [],
             "sources": hits,
             "best_score": best_score,
@@ -327,6 +332,7 @@ def ask(
             "output_tokens": output_tokens,
             "cost_usd": cost_usd,
             "route_used": "qa",
+            "intent": "qa",
             "cached": False,
             "batches_used": 0,
         }
@@ -335,6 +341,7 @@ def ask(
     return {
         "answer": cleaned_answer,
         "refused": False,
+        "refusal_reason": None,
         "citations": citations,
         "sources": hits,
         "best_score": best_score,
@@ -343,6 +350,7 @@ def ask(
         "output_tokens": output_tokens,
         "cost_usd": cost_usd,
         "route_used": "qa",
+        "intent": "qa",
         "cached": False,
         "batches_used": 0,
     }
@@ -484,6 +492,7 @@ def stream_ask(
             {
                 "answer": "I don't know",
                 "refused": True,
+                "refusal_reason": "no_hits" if not hits else "below_threshold",
                 "citations": [],
                 "sources": hits,
                 "best_score": best_score,
@@ -491,6 +500,10 @@ def stream_ask(
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cost_usd": 0.0,
+                "route_used": "qa",
+                "intent": "qa",
+                "cached": False,
+                "batches_used": 0,
             },
         )
         return
@@ -569,6 +582,7 @@ def stream_ask(
             {
                 "answer": "I don't know",
                 "refused": True,
+                "refusal_reason": "model_refused",
                 "citations": [],
                 "sources": hits,
                 "best_score": best_score,
@@ -576,6 +590,10 @@ def stream_ask(
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
                 "cost_usd": cost_usd,
+                "route_used": "qa",
+                "intent": "qa",
+                "cached": False,
+                "batches_used": 0,
             },
         )
         return
@@ -597,6 +615,7 @@ def stream_ask(
             {
                 "answer": "I don't know",
                 "refused": True,
+                "refusal_reason": "no_valid_citations",
                 "citations": [],
                 "sources": hits,
                 "best_score": best_score,
@@ -604,6 +623,10 @@ def stream_ask(
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
                 "cost_usd": cost_usd,
+                "route_used": "qa",
+                "intent": "qa",
+                "cached": False,
+                "batches_used": 0,
             },
         )
         return
@@ -613,6 +636,7 @@ def stream_ask(
         {
             "answer": cleaned_answer,
             "refused": False,
+            "refusal_reason": None,
             "citations": citations,
             "sources": hits,
             "best_score": best_score,
@@ -621,6 +645,7 @@ def stream_ask(
             "output_tokens": output_tokens,
             "cost_usd": cost_usd,
             "route_used": "qa",
+            "intent": "qa",
             "cached": False,
             "batches_used": 0,
         },

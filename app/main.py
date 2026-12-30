@@ -39,9 +39,11 @@ from app.db import (
     Chunk,
     Document,
     GeneratedQuestion,
+    IngestionEvent,
     Message,
     Page,
     QueryLog,
+    QueryTrace,
     Retrieval,
     User,
     get_session,
@@ -51,6 +53,7 @@ from app.highlight import render_highlight_with_status
 from app.ingest import (
     CorruptPdfError,
     PdfValidationError,
+    count_chroma_chunks,
     file_sha256,
     index_document,
     validate_pdf,
@@ -805,6 +808,13 @@ def ask_question(
                     )
                 )
 
+        _add_query_trace_in_session(
+            session,
+            user_id=current_user.user_id,
+            question=body.question,
+            file_name_filter=body.file_name,
+            result=result,
+        )
         message_id = assistant_message.message_id
 
     excerpt_limit = settings.source_excerpt_chars
@@ -858,11 +868,137 @@ def _sse_event(event_name: str, payload: dict[str, Any]) -> str:
     return f"event: {event_name}\ndata: {json.dumps(payload)}\n\n"
 
 
+def _add_query_trace_in_session(
+    session: Any,
+    *,
+    user_id: str,
+    question: str,
+    file_name_filter: str | None,
+    result: dict[str, Any],
+) -> QueryTrace:
+    """Persist a QueryTrace row inside an open SQLAlchemy session."""
+    sources = result.get("sources") or []
+    citations = result.get("citations") or []
+
+    # Determine which document IDs were involved in this query
+    if file_name_filter:
+        doc_ids = list(
+            session.scalars(
+                select(Document.doc_id).where(
+                    Document.user_id == user_id,
+                    Document.file_name == file_name_filter,
+                )
+            ).all()
+        )
+    else:
+        referenced_names = {
+            str(item["file_name"])
+            for item in (*sources, *citations)
+            if item.get("file_name")
+        }
+        if referenced_names:
+            doc_ids = list(
+                session.scalars(
+                    select(Document.doc_id).where(
+                        Document.user_id == user_id,
+                        Document.file_name.in_(referenced_names),
+                    )
+                ).all()
+            )
+        else:
+            doc_ids = list(
+                session.scalars(
+                    select(Document.doc_id).where(
+                        Document.user_id == user_id,
+                        Document.status != "failed",
+                    )
+                ).all()
+            )
+
+    retrieval_payload = [
+        {
+            "chunk_id": s.get("chunk_id"),
+            "file_name": s.get("file_name"),
+            "page_number": s.get("page_number"),
+            "vector_score": s.get("vector_score"),
+            "bm25_score": s.get("bm25_score"),
+            "rerank_score": s.get("rerank_score"),
+            "score": float(s.get("score", 0.0)),
+            "text": str(s.get("text", ""))[:120],
+        }
+        for s in sources
+    ]
+
+    route_used = str(result.get("route_used", "qa"))
+    intent = str(result.get("intent", route_used))
+    trace = QueryTrace(
+        user_id=user_id,
+        doc_ids_json=json.dumps(doc_ids),
+        question=question,
+        route_used=route_used,
+        intent=intent,
+        retrieval_json=json.dumps(retrieval_payload),
+        refused=bool(result.get("refused", False)),
+        refusal_reason=result.get("refusal_reason"),
+        answer_chars=len(str(result.get("answer", ""))),
+        latency_ms=int(result.get("latency_ms", 0)),
+        input_tokens=int(result.get("input_tokens", 0)),
+        output_tokens=int(result.get("output_tokens", 0)),
+        cost_usd=float(result.get("cost_usd", 0.0)),
+    )
+    session.add(trace)
+    return trace
+
+
+def _serialize_query_trace(trace: QueryTrace, *, include_retrieval: bool = True) -> dict[str, Any]:
+    """Convert a QueryTrace ORM row into an API dictionary."""
+    retrieval = json.loads(trace.retrieval_json or "[]")
+    top_score = max((float(h.get("score", 0.0)) for h in retrieval), default=None) if retrieval else None
+    payload: dict[str, Any] = {
+        "trace_id": trace.trace_id,
+        "doc_ids": json.loads(trace.doc_ids_json or "[]"),
+        "question": trace.question,
+        "route_used": trace.route_used,
+        "intent": trace.intent,
+        "refused": bool(trace.refused),
+        "refusal_reason": trace.refusal_reason,
+        "top_score": top_score,
+        "answer_chars": int(trace.answer_chars),
+        "latency_ms": int(trace.latency_ms),
+        "input_tokens": int(trace.input_tokens),
+        "output_tokens": int(trace.output_tokens),
+        "cost_usd": float(trace.cost_usd),
+        "created_at": trace.created_at.isoformat() if trace.created_at else None,
+    }
+    if include_retrieval:
+        payload["retrieval"] = retrieval
+    return payload
+
+
+def _compute_trace_totals(traces: list[QueryTrace]) -> dict[str, Any]:
+    """Compute total_queries, total_cost_usd, and avg_latency_ms for a list of traces."""
+    total_queries = len(traces)
+    total_cost = round(sum(float(t.cost_usd) for t in traces), 8)
+    avg_latency = (
+        round(sum(int(t.latency_ms) for t in traces) / total_queries, 2)
+        if total_queries
+        else 0.0
+    )
+    return {
+        "total_queries": total_queries,
+        "total_cost_usd": total_cost,
+        "avg_latency_ms": avg_latency,
+    }
+
+
 def _persist_ask_result(
     session_id: str,
     question: str,
     top_k: int,
     result: dict[str, Any],
+    *,
+    user_id: str | None = None,
+    file_name_filter: str | None = None,
 ) -> str:
     """Persist user message, assistant message, query log, and retrievals after completion."""
     with get_session() as session:
@@ -921,6 +1057,15 @@ def _persist_ask_result(
                         score=float(source["score"]),
                     )
                 )
+
+        if user_id is not None:
+            _add_query_trace_in_session(
+                session,
+                user_id=user_id,
+                question=question,
+                file_name_filter=file_name_filter,
+                result=result,
+            )
 
         return assistant_message.message_id
 
@@ -993,6 +1138,8 @@ async def ask_question_stream(
                         body.question,
                         resolved_top_k,
                         payload,
+                        user_id=current_user.user_id,
+                        file_name_filter=body.file_name,
                     )
                     citations = [
                         (
@@ -1383,3 +1530,166 @@ def get_question_set(
                 for q, fname in rows
             ],
         }
+
+
+@app.get("/documents/{doc_id}/evaluation")
+def get_document_evaluation(
+    doc_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    """Return ingestion stage trace, per-page breakdown, consistency check, and query totals."""
+    with get_session() as session:
+        doc = session.scalar(
+            select(Document).where(
+                Document.doc_id == doc_id,
+                Document.user_id == current_user.user_id,
+            )
+        )
+        if doc is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+
+        stage_order = {
+            "upload": 0,
+            "validate": 1,
+            "extract": 2,
+            "ocr": 3,
+            "chunk": 4,
+            "embed": 5,
+            "index": 6,
+            "ready": 7,
+        }
+        event_rows = session.scalars(
+            select(IngestionEvent)
+            .where(
+                IngestionEvent.doc_id == doc_id,
+                IngestionEvent.user_id == current_user.user_id,
+            )
+            .order_by(IngestionEvent.started_at.asc())
+        ).all()
+        event_rows = sorted(event_rows, key=lambda e: stage_order.get(e.stage, 99))
+
+        stages = [
+            {
+                "event_id": ev.event_id,
+                "stage": ev.stage,
+                "status": ev.status,
+                "detail": json.loads(ev.detail_json or "{}"),
+                "started_at": ev.started_at.isoformat() if ev.started_at else None,
+                "ended_at": ev.ended_at.isoformat() if ev.ended_at else None,
+                "duration_ms": int(ev.duration_ms),
+            }
+            for ev in event_rows
+        ]
+
+        page_rows = session.scalars(
+            select(Page)
+            .where(Page.doc_id == doc_id)
+            .order_by(Page.page_number.asc())
+        ).all()
+        chunk_rows = session.execute(
+            select(Chunk.chunk_id, Chunk.page_id).where(Chunk.doc_id == doc_id)
+        ).all()
+        chunk_ids = [str(r.chunk_id) for r in chunk_rows]
+        chunks_by_page: dict[int, int] = {}
+        for row in chunk_rows:
+            chunks_by_page[int(row.page_id)] = chunks_by_page.get(int(row.page_id), 0) + 1
+
+        pages = [
+            {
+                "page_number": int(p.page_number),
+                "char_count": int(p.char_count),
+                "needs_ocr": bool(p.needs_ocr),
+                "ocr_used": bool(p.ocr_used),
+                "ocr_confidence": p.ocr_confidence,
+                "low_confidence": bool(p.low_confidence),
+                "ocr_error": p.ocr_error,
+                "chunk_count": int(chunks_by_page.get(int(p.page_id), 0)),
+            }
+            for p in page_rows
+        ]
+
+        user_traces = session.scalars(
+            select(QueryTrace).where(QueryTrace.user_id == current_user.user_id)
+        ).all()
+        doc_traces = [
+            t for t in user_traces if doc_id in json.loads(t.doc_ids_json or "[]")
+        ]
+        totals = _compute_trace_totals(doc_traces)
+
+        sqlite_count = len(chunk_ids)
+        doc_summary = {
+            "doc_id": doc.doc_id,
+            "file_name": doc.file_name,
+            "status": doc.status,
+            "page_count": int(doc.page_count),
+            "chunk_count": sqlite_count,
+            "ocr_pages_count": sum(1 for p in pages if p["ocr_used"]),
+            "low_confidence_pages_count": sum(1 for p in pages if p["low_confidence"]),
+            "uploaded_at": doc.uploaded_at.isoformat() if doc.uploaded_at else None,
+        }
+
+    chroma_count = count_chroma_chunks(chunk_ids)
+    consistency = {
+        "chroma": chroma_count,
+        "sqlite": sqlite_count,
+        "match": chroma_count == sqlite_count,
+    }
+    return {
+        "document": doc_summary,
+        "stages": stages,
+        "pages": pages,
+        "consistency": consistency,
+        "totals": totals,
+    }
+
+
+@app.get("/documents/{doc_id}/queries")
+def get_document_queries(
+    doc_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Return recent query traces involving doc_id for the authenticated user."""
+    bounded_limit = max(1, min(200, int(limit)))
+    with get_session() as session:
+        doc = session.scalar(
+            select(Document).where(
+                Document.doc_id == doc_id,
+                Document.user_id == current_user.user_id,
+            )
+        )
+        if doc is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+
+        all_traces = session.scalars(
+            select(QueryTrace)
+            .where(QueryTrace.user_id == current_user.user_id)
+            .order_by(QueryTrace.created_at.desc())
+        ).all()
+        matching = [
+            t for t in all_traces if doc_id in json.loads(t.doc_ids_json or "[]")
+        ]
+        totals = _compute_trace_totals(matching)
+        limited = matching[:bounded_limit]
+        return {
+            "traces": [_serialize_query_trace(t) for t in limited],
+            "totals": totals,
+        }
+
+
+@app.get("/queries/{trace_id}")
+def get_query_trace(
+    trace_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    """Return one full query trace owned by the authenticated user."""
+    with get_session() as session:
+        trace = session.scalar(
+            select(QueryTrace).where(
+                QueryTrace.trace_id == trace_id,
+                QueryTrace.user_id == current_user.user_id,
+            )
+        )
+        if trace is None:
+            raise HTTPException(status_code=404, detail="Query trace not found.")
+        return _serialize_query_trace(trace, include_retrieval=True)
