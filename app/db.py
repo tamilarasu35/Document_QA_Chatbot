@@ -258,6 +258,39 @@ class Summary(Base):
     )
 
 
+class GeneratedQuestion(Base):
+    """Study question generated from a document (grouped into sets by set_id)."""
+
+    __tablename__ = "generated_questions"
+
+    question_id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    set_id: Mapped[str] = mapped_column(Uuid(as_uuid=False), nullable=False, index=True)
+    doc_id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False),
+        ForeignKey("documents.doc_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    user_id: Mapped[str | None] = mapped_column(
+        Uuid(as_uuid=False),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    page_start: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    page_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    difficulty: Mapped[str] = mapped_column(String(20), nullable=False, default="medium")
+    language: Mapped[str] = mapped_column(String(16), nullable=False, default="en")
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    answer: Mapped[str] = mapped_column(Text, nullable=False)
+    cite_page: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+
+
 class Retrieval(Base):
     """Retrieved chunk rank and score for a query log entry."""
 

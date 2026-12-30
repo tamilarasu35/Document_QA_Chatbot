@@ -323,6 +323,89 @@ def submit_feedback_api(
     )
 
 
+def generate_questions_api(
+    api_url: str,
+    doc_id: str,
+    *,
+    count: int = 10,
+    difficulty: str = "medium",
+    language: str = "en",
+    page_start: int | None = None,
+    page_end: int | None = None,
+    token: str | None = None,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Generate study questions via POST /documents/{doc_id}/questions."""
+    base = api_url.rstrip("/")
+    payload: dict[str, Any] = {
+        "count": count,
+        "difficulty": difficulty,
+        "language": language,
+    }
+    if page_start is not None:
+        payload["page_start"] = page_start
+    if page_end is not None:
+        payload["page_end"] = page_end
+    return dict(
+        _request(
+            "POST",
+            f"{base}/documents/{doc_id}/questions",
+            json=payload,
+            headers=_auth_headers(token),
+            timeout=120.0,
+            client=client,
+        )
+    )
+
+
+def fetch_question_sets_api(
+    api_url: str,
+    doc_id: str,
+    token: str | None = None,
+    client: httpx.Client | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch saved question sets via GET /documents/{doc_id}/question-sets."""
+    base = api_url.rstrip("/")
+    return list(
+        _request(
+            "GET",
+            f"{base}/documents/{doc_id}/question-sets",
+            headers=_auth_headers(token),
+            client=client,
+        )
+    )
+
+
+def fetch_question_set_api(
+    api_url: str,
+    set_id: str,
+    token: str | None = None,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Fetch all questions in a saved set via GET /question-sets/{set_id}."""
+    base = api_url.rstrip("/")
+    return dict(
+        _request(
+            "GET",
+            f"{base}/question-sets/{set_id}",
+            headers=_auth_headers(token),
+            client=client,
+        )
+    )
+
+
+def format_questions_markdown(file_name: str, questions: list[dict[str, Any]]) -> str:
+    """Format generated study questions as a downloadable Markdown document."""
+    lines = [f"# Study Questions — {file_name}", ""]
+    for idx, q in enumerate(questions, start=1):
+        lines.append(f"## {idx}. {q['question']}")
+        lines.append(f"- **Difficulty:** {q.get('difficulty', 'medium')}")
+        lines.append(f"- **Answer:** {q['answer']}")
+        lines.append(f"- **Citation:** {q.get('file_name', file_name)}, p. {q['cite_page']}")
+        lines.append("")
+    return "\n".join(lines)
+
+
 def format_status_chip(status: str) -> str:
     """Format document status as a readable status chip label."""
     normalized = status.strip().lower()
@@ -584,6 +667,121 @@ def _render_assistant_extras(
             st.caption(f"Feedback recorded: {current_fb}")
 
 
+def _render_study_view(api_url: str, token: str, documents: list[dict[str, Any]]) -> None:
+    """Render study question generator, saved sets, and Markdown export."""
+    ready_docs = [
+        doc for doc in documents if str(doc.get("status", "")).lower() == "ready"
+    ]
+    if not ready_docs:
+        st.info("Upload and finish indexing a PDF in the sidebar first to generate study questions.")
+        return
+
+    doc_labels = {str(d["doc_id"]): f"{d['file_name']} ({d['page_count']} pages)" for d in ready_docs}
+    selected_doc_id = st.selectbox(
+        "Document",
+        options=list(doc_labels.keys()),
+        format_func=lambda did: doc_labels[did],
+        key="study_doc_id",
+    )
+    selected_doc = next(d for d in ready_docs if str(d["doc_id"]) == selected_doc_id)
+    max_pages = max(1, int(selected_doc.get("page_count") or 1))
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        count = int(st.number_input("Questions", min_value=1, max_value=30, value=10, step=1))
+    with c2:
+        difficulty = st.selectbox("Difficulty", options=["easy", "medium", "hard"], index=1)
+    with c3:
+        language = st.selectbox("Language", options=["en", "ta"], index=0)
+
+    use_range = st.checkbox("Restrict to page range", value=False)
+    page_start: int | None = None
+    page_end: int | None = None
+    if use_range:
+        r1, r2 = st.columns(2)
+        with r1:
+            page_start = int(
+                st.number_input("Start page", min_value=1, max_value=max_pages, value=1, step=1)
+            )
+        with r2:
+            page_end = int(
+                st.number_input(
+                    "End page", min_value=1, max_value=max_pages, value=max_pages, step=1
+                )
+            )
+
+    if st.button("Generate study questions", type="primary"):
+        with st.spinner("Generating and verifying study questions..."):
+            try:
+                generated = generate_questions_api(
+                    api_url,
+                    selected_doc_id,
+                    count=count,
+                    difficulty=difficulty,
+                    language=language,
+                    page_start=page_start,
+                    page_end=page_end,
+                    token=token,
+                )
+                st.session_state["active_study_set"] = {
+                    "set_id": generated.get("set_id"),
+                    "file_name": selected_doc["file_name"],
+                    "questions": generated.get("questions", []),
+                    "dropped_count": int(generated.get("dropped_count", 0)),
+                }
+                if generated.get("dropped_count"):
+                    st.caption(
+                        f"Dropped {generated['dropped_count']} unverified question(s) during citation check."
+                    )
+            except ApiClientError as exc:
+                st.error(str(exc))
+
+    active_set = st.session_state.get("active_study_set")
+    if active_set and active_set.get("questions"):
+        questions = active_set["questions"]
+        st.subheader(f"Study Set ({len(questions)} questions)")
+        md_content = format_questions_markdown(str(active_set["file_name"]), questions)
+        st.download_button(
+            "Download as Markdown",
+            data=md_content,
+            file_name=f"study_questions_{Path(str(active_set['file_name'])).stem}.md",
+            mime="text/markdown",
+        )
+        for idx, q in enumerate(questions, start=1):
+            st.markdown(f"**{idx}. {q['question']}**")
+            with st.expander(f"Show answer & citation (#{idx})"):
+                st.write(q["answer"])
+                st.caption(f"Citation: `{q.get('file_name', active_set['file_name'])}, p. {q['cite_page']}`")
+
+    with st.expander("Previous question sets"):
+        try:
+            sets = fetch_question_sets_api(api_url, selected_doc_id, token=token)
+        except ApiClientError as exc:
+            st.error(str(exc))
+            sets = []
+        if not sets:
+            st.caption("No previous sets saved for this document yet.")
+        else:
+            for item in sets:
+                sid = str(item["set_id"])
+                label = (
+                    f"{item['question_count']} Qs · {item['difficulty']} · {item['language']} "
+                    f"(pages {item['page_start']}-{item['page_end']})"
+                )
+                if st.button(f"Load: {label}", key=f"load_qset_{sid}"):
+                    try:
+                        loaded = fetch_question_set_api(api_url, sid, token=token)
+                        st.session_state["active_study_set"] = {
+                            "set_id": loaded["set_id"],
+                            "file_name": loaded["file_name"],
+                            "questions": loaded.get("questions", []),
+                            "dropped_count": 0,
+                        }
+                        st.rerun()
+                    except ApiClientError as exc:
+                        st.error(str(exc))
+
+
 def main() -> None:
     """Run the Streamlit DocQA application."""
     st.set_page_config(page_title="DocQA - Document Q&A with Citations")
@@ -599,6 +797,16 @@ def main() -> None:
 
     _init_session_state(api_url, token)
     documents = _render_sidebar(api_url, token)
+
+    mode = st.radio(
+        "Workspace",
+        options=["Chat", "Study"],
+        horizontal=True,
+        label_visibility="collapsed",
+    )
+    if mode == "Study":
+        _render_study_view(api_url, token, documents)
+        return
 
     ready_files = [
         str(doc["file_name"])

@@ -26,7 +26,7 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from openai import APIError as OpenAIAPIError
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import case, delete, func, select
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -38,6 +38,7 @@ from app.db import (
     ChatSession,
     Chunk,
     Document,
+    GeneratedQuestion,
     Message,
     Page,
     QueryLog,
@@ -55,6 +56,7 @@ from app.ingest import (
     validate_pdf,
 )
 from app.keyword_index import rebuild_keyword_index
+from app.questions import QuestionGenerationError, generate_questions
 from app.vector_store import delete_by_file_name, get_collection
 from app.worker import enqueue_ingest_job, get_job_status
 from eval.run_eval import run_evaluation
@@ -203,6 +205,27 @@ class EvalRunRequest(BaseModel):
     """Optional request body for triggering evaluation."""
 
     use_judge: bool = False
+
+
+class GenerateQuestionsRequest(BaseModel):
+    """Request body for generating study questions from a document or page range."""
+
+    count: int = Field(default=10, ge=1, le=30)
+    difficulty: Literal["easy", "medium", "hard"] = "medium"
+    language: Literal["en", "ta"] = "en"
+    page_start: int | None = Field(default=None, ge=1)
+    page_end: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def check_page_range(self) -> "GenerateQuestionsRequest":
+        """Reject inverted page ranges with a clear 422 validation error."""
+        if (
+            self.page_start is not None
+            and self.page_end is not None
+            and self.page_start > self.page_end
+        ):
+            raise ValueError("page_start must not be greater than page_end.")
+        return self
 
 
 @app.exception_handler(Exception)
@@ -1223,3 +1246,140 @@ def trigger_evaluation(
         "summary": summary_df.fillna("").to_dict(orient="records"),
         "detailed": detailed_df.fillna("").to_dict(orient="records"),
     }
+
+
+@app.post("/documents/{doc_id}/questions")
+def create_document_questions(
+    doc_id: str,
+    body: GenerateQuestionsRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    """Generate, verify, and persist study questions for the authenticated user's document."""
+    with get_session() as session:
+        doc = session.scalar(
+            select(Document).where(
+                Document.doc_id == doc_id,
+                Document.user_id == current_user.user_id,
+            )
+        )
+        if doc is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+
+    try:
+        result = generate_questions(
+            doc_id,
+            user_id=current_user.user_id,
+            count=body.count,
+            difficulty=body.difficulty,
+            language=body.language,
+            page_start=body.page_start,
+            page_end=body.page_end,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Document not found.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (QuestionGenerationError, AnthropicAPIError, OpenAIAPIError, httpx.HTTPError) as exc:
+        logger.warning("Study question generation failed for doc_id=%s: %s", doc_id, exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Could not generate valid study questions right now. Please try again.",
+        ) from exc
+
+    return {
+        "set_id": result["set_id"],
+        "questions": result["questions"],
+        "dropped_count": result["dropped_count"],
+        "latency_ms": result["latency_ms"],
+        "cost_usd": result["cost_usd"],
+    }
+
+
+@app.get("/documents/{doc_id}/question-sets")
+def list_document_question_sets(
+    doc_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> list[dict[str, Any]]:
+    """List previous generated question sets for the authenticated user's document."""
+    with get_session() as session:
+        doc = session.scalar(
+            select(Document).where(
+                Document.doc_id == doc_id,
+                Document.user_id == current_user.user_id,
+            )
+        )
+        if doc is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+
+        rows = session.scalars(
+            select(GeneratedQuestion)
+            .where(
+                GeneratedQuestion.doc_id == doc_id,
+                GeneratedQuestion.user_id == current_user.user_id,
+            )
+            .order_by(GeneratedQuestion.created_at.desc())
+        ).all()
+
+        sets_map: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            entry = sets_map.get(row.set_id)
+            if entry is None:
+                sets_map[row.set_id] = {
+                    "set_id": row.set_id,
+                    "doc_id": row.doc_id,
+                    "file_name": doc.file_name,
+                    "difficulty": row.difficulty,
+                    "language": row.language,
+                    "page_start": row.page_start,
+                    "page_end": row.page_end,
+                    "question_count": 1,
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                }
+            else:
+                entry["question_count"] += 1
+        return list(sets_map.values())
+
+
+@app.get("/question-sets/{set_id}")
+def get_question_set(
+    set_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    """Return all questions in a generated question set owned by the current user."""
+    with get_session() as session:
+        rows = session.execute(
+            select(GeneratedQuestion, Document.file_name)
+            .join(Document, Document.doc_id == GeneratedQuestion.doc_id)
+            .where(
+                GeneratedQuestion.set_id == set_id,
+                GeneratedQuestion.user_id == current_user.user_id,
+            )
+            .order_by(GeneratedQuestion.created_at.asc(), GeneratedQuestion.cite_page.asc())
+        ).all()
+
+        if not rows:
+            raise HTTPException(status_code=404, detail="Question set not found.")
+
+        first_q, file_name = rows[0]
+        return {
+            "set_id": first_q.set_id,
+            "doc_id": first_q.doc_id,
+            "file_name": file_name,
+            "difficulty": first_q.difficulty,
+            "language": first_q.language,
+            "page_start": first_q.page_start,
+            "page_end": first_q.page_end,
+            "created_at": first_q.created_at.isoformat() if first_q.created_at else None,
+            "questions": [
+                {
+                    "question_id": q.question_id,
+                    "question": q.question,
+                    "answer": q.answer,
+                    "cite_page": q.cite_page,
+                    "file_name": fname,
+                    "difficulty": q.difficulty,
+                    "language": q.language,
+                }
+                for q, fname in rows
+            ],
+        }
