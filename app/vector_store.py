@@ -34,14 +34,33 @@ def get_collection(
     )
 
 
+def _build_where_filter(
+    *,
+    user_id: str | None = None,
+    file_name: str | None = None,
+) -> dict[str, Any] | None:
+    """Build a Chroma metadata filter compatible with Chroma's >=2 clause $and requirement."""
+    clauses: list[dict[str, Any]] = []
+    if user_id is not None:
+        clauses.append({"user_id": str(user_id)})
+    if file_name:
+        clauses.append({"file_name": file_name})
+    if len(clauses) >= 2:
+        return {"$and": clauses}
+    if len(clauses) == 1:
+        return clauses[0]
+    return None
+
+
 def add_chunks(
     chunks: list[dict[str, Any]],
     vectors: list[list[float]],
     *,
+    user_id: str | None = None,
     persist_dir: str | Path | None = None,
     collection_name: str | None = None,
 ) -> None:
-    """Store chunk texts, metadata, and embedding vectors in ChromaDB."""
+    """Store chunk texts, metadata (including user_id), and embedding vectors in ChromaDB."""
     if not chunks:
         return
     if len(chunks) != len(vectors):
@@ -57,6 +76,11 @@ def add_chunks(
             embeddings=vectors,
             metadatas=[
                 {
+                    "user_id": str(
+                        c["user_id"]
+                        if c.get("user_id") is not None
+                        else (user_id if user_id is not None else "")
+                    ),
                     "file_name": str(c["file_name"]),
                     "page_number": int(c["page_number"]),
                     "chunk_index": int(c.get("chunk_index", 0)),
@@ -71,10 +95,11 @@ def query(
     k: int = 5,
     file_name: str | None = None,
     *,
+    user_id: str | None = None,
     persist_dir: str | Path | None = None,
     collection_name: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Query the top-k closest chunks for a vector, optionally filtered by file_name."""
+    """Query the top-k closest chunks for a vector, filtered by user_id and/or file_name."""
     with _CHROMA_LOCK:
         collection = get_collection(persist_dir=persist_dir, collection_name=collection_name)
         total = collection.count()
@@ -82,7 +107,7 @@ def query(
             return []
 
         n_results = min(k, total)
-        where_filter = {"file_name": file_name} if file_name else None
+        where_filter = _build_where_filter(user_id=user_id, file_name=file_name)
 
         result = collection.query(
             query_embeddings=[vector],
@@ -104,6 +129,7 @@ def query(
                 "text": doc_text,
                 "file_name": meta["file_name"],
                 "page_number": int(meta["page_number"]),
+                "user_id": meta.get("user_id") or None,
                 "distance": float(dist),
             }
         )
@@ -113,15 +139,18 @@ def query(
 def delete_by_file_name(
     file_name: str,
     *,
+    user_id: str | None = None,
     persist_dir: str | Path | None = None,
     collection_name: str | None = None,
 ) -> int:
-    """Delete all vectors belonging to file_name from ChromaDB and return removed count."""
+    """Delete vectors matching file_name (and optional user_id) from ChromaDB."""
+    where_filter = _build_where_filter(user_id=user_id, file_name=file_name)
+    assert where_filter is not None
     with _CHROMA_LOCK:
         collection = get_collection(persist_dir=persist_dir, collection_name=collection_name)
-        existing = collection.get(where={"file_name": file_name}, include=[])
+        existing = collection.get(where=where_filter, include=[])
         existing_ids = existing.get("ids") or []
         if not existing_ids:
             return 0
-        collection.delete(where={"file_name": file_name})
+        collection.delete(where=where_filter)
         return len(existing_ids)

@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import anthropic
+import fakeredis
 import httpx
 import pymupdf
 import pytest
@@ -12,6 +13,17 @@ from sqlalchemy import func, select
 
 from app.db import Document, QueryLog, Retrieval, get_session, init_db
 from app.main import _runtime_overrides, app
+from app.worker import configure_worker
+
+TEST_JWT_SECRET = "api-test-jwt-secret-key-at-least-32-chars!"
+
+
+def _auth_headers(client: TestClient, email: str = "tester@example.com") -> dict[str, str]:
+    """Register and log in a test user and return Bearer authorization headers."""
+    client.post("/auth/register", json={"email": email, "password": "password123"})
+    login = client.post("/auth/login", json={"email": email, "password": "password123"})
+    assert login.status_code == 200
+    return {"Authorization": f"Bearer {login.json()['access_token']}"}
 
 
 def _make_pdf_bytes(page_texts: list[str]) -> bytes:
@@ -55,6 +67,8 @@ def api_client(
     monkeypatch.setenv("CHROMA_DIR", str(chroma_dir))
     monkeypatch.setenv("CHROMA_COLLECTION", "docs")
     monkeypatch.setenv("UPLOAD_DIR", str(upload_dir))
+    monkeypatch.setenv("PAGE_IMAGES_DIR", str(tmp_path / "page_images"))
+    monkeypatch.setenv("JWT_SECRET", TEST_JWT_SECRET)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
     monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
     monkeypatch.setenv("SCORE_THRESHOLD", "0.35")
@@ -73,11 +87,16 @@ def api_client(
         lambda api_key=None: SimpleNamespace(messages=_FakeMessages()),
     )
 
+    configure_worker(connection=fakeredis.FakeRedis(), is_async=False)
     _runtime_overrides.clear()
     init_db(db_url)
-    with TestClient(app) as client:
-        yield client
-    _runtime_overrides.clear()
+    try:
+        with TestClient(app) as client:
+            client.headers.update(_auth_headers(client))
+            yield client
+    finally:
+        configure_worker(connection=None, is_async=None)
+        _runtime_overrides.clear()
 
 
 def test_health_endpoint(api_client: TestClient) -> None:
@@ -98,18 +117,19 @@ def test_full_flow_upload_ask_history_feedback_delete(
         ]
     )
 
-    # 1. Upload document
+    # 1. Upload document (returns 202 and finishes via sync fakeredis RQ worker)
     upload_resp = api_client.post(
         "/documents",
         files={"file": ("Leave_Policy.pdf", pdf_bytes, "application/pdf")},
     )
-    assert upload_resp.status_code == 200
+    assert upload_resp.status_code == 202
     doc_data = upload_resp.json()
-    assert doc_data["file_name"] == "Leave_Policy.pdf"
-    assert doc_data["page_count"] == 2
-    assert doc_data["status"] == "ready"
-    assert doc_data["duplicate"] is False
+    assert doc_data["status"] == "processing"
+    assert doc_data["job_id"]
     doc_id = doc_data["doc_id"]
+    job_resp = api_client.get(f"/jobs/{doc_data['job_id']}")
+    assert job_resp.status_code == 200
+    assert job_resp.json()["status"] == "finished"
 
     # 2. Duplicate upload returns 200 with duplicate=True
     dup_resp = api_client.post(
@@ -276,7 +296,7 @@ def test_missing_api_key_or_upstream_failure_returns_503(
             "/documents",
             files={"file": ("Leave.pdf", pdf_bytes, "application/pdf")},
         ).status_code
-        == 200
+        == 202
     )
     session_id = api_client.post("/sessions").json()["session_id"]
 
@@ -318,18 +338,24 @@ def test_unexpected_error_returns_500_without_stack_trace(
     monkeypatch.setattr("app.config.load_dotenv", lambda **kwargs: False)
     monkeypatch.setenv("DATABASE_URL", db_url)
     monkeypatch.setenv("UPLOAD_DIR", str(tmp_path / "uploads"))
+    monkeypatch.setenv("JWT_SECRET", TEST_JWT_SECRET)
+    configure_worker(connection=fakeredis.FakeRedis(), is_async=False)
     init_db(db_url)
 
-    with TestClient(app, raise_server_exceptions=False) as err_client:
-        session_id = err_client.post("/sessions").json()["session_id"]
-        monkeypatch.setattr(
-            "app.main.ask",
-            lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("secret internal bug")),
-        )
-        resp = err_client.post(
-            "/ask",
-            json={"session_id": session_id, "question": "Trigger unexpected error"},
-        )
+    try:
+        with TestClient(app, raise_server_exceptions=False) as err_client:
+            err_client.headers.update(_auth_headers(err_client, "err@example.com"))
+            session_id = err_client.post("/sessions").json()["session_id"]
+            monkeypatch.setattr(
+                "app.main.ask",
+                lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("secret internal bug")),
+            )
+            resp = err_client.post(
+                "/ask",
+                json={"session_id": session_id, "question": "Trigger unexpected error"},
+            )
+    finally:
+        configure_worker(connection=None, is_async=None)
 
     assert resp.status_code == 500
     assert resp.json() == {"detail": "An unexpected internal server error occurred."}

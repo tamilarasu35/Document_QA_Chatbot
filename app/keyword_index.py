@@ -142,6 +142,7 @@ def rebuild_keyword_index(database_url: str | None = None) -> int:
             select(
                 Chunk.chunk_id,
                 Document.file_name,
+                Document.user_id,
                 Page.page_number,
                 Chunk.text,
             )
@@ -155,7 +156,7 @@ def rebuild_keyword_index(database_url: str | None = None) -> int:
             "file_name": row.file_name,
             "page_number": int(row.page_number),
             "text": row.text,
-            "user_id": None,
+            "user_id": row.user_id,
         }
         for row in rows
     ]

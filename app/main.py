@@ -13,7 +13,16 @@ from typing import Annotated, Any, Literal
 import httpx
 import pandas as pd
 from anthropic import APIError as AnthropicAPIError
-from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import (
+    Body,
+    Depends,
+    FastAPI,
+    File,
+    HTTPException,
+    Request,
+    UploadFile,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from openai import APIError as OpenAIAPIError
@@ -22,6 +31,8 @@ from sqlalchemy import case, delete, func, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.answer import ask, stream_ask
+from app.auth import get_current_user, validate_jwt_secret
+from app.auth import router as auth_router
 from app.config import get_settings
 from app.db import (
     ChatSession,
@@ -31,13 +42,21 @@ from app.db import (
     Page,
     QueryLog,
     Retrieval,
+    User,
     get_session,
     init_db,
 )
 from app.highlight import render_highlight_with_status
-from app.ingest import CorruptPdfError, PdfValidationError, file_sha256, index_document
+from app.ingest import (
+    CorruptPdfError,
+    PdfValidationError,
+    file_sha256,
+    index_document,
+    validate_pdf,
+)
 from app.keyword_index import rebuild_keyword_index
 from app.vector_store import delete_by_file_name, get_collection
+from app.worker import enqueue_ingest_job, get_job_status
 from eval.run_eval import run_evaluation
 
 logger = logging.getLogger(__name__)
@@ -102,15 +121,18 @@ def _current_settings_payload() -> dict[str, Any]:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize SQLite tables and upload directory on application startup."""
+    """Validate JWT_SECRET, initialize SQLite tables, and build keyword index on startup."""
+    validate_jwt_secret()
     settings = get_settings()
     Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
+    (Path(settings.upload_dir) / "tmp").mkdir(parents=True, exist_ok=True)
     init_db()
     rebuild_keyword_index()
     yield
 
 
 app = FastAPI(title="DocQA API", version="0.1.0", lifespan=lifespan)
+app.include_router(auth_router)
 
 _cors_origins = [
     origin.strip()
@@ -199,15 +221,18 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/documents")
-def upload_document(file: Annotated[UploadFile, File()]) -> dict[str, Any]:
-    """Upload, validate, and index a PDF document."""
+@app.post("/documents", status_code=status.HTTP_202_ACCEPTED)
+def upload_document(
+    file: Annotated[UploadFile, File()],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    """Validate PDF, save to data/uploads/tmp, and enqueue background indexing on RQ."""
     settings = get_settings()
-    upload_dir = Path(settings.upload_dir)
-    upload_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(settings.upload_dir) / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
 
     original_name = Path(file.filename or "upload.pdf").name
-    temp_path = upload_dir / f"{uuid.uuid4()}_{original_name}"
+    temp_path = tmp_dir / f"{uuid.uuid4()}_{original_name}"
 
     chunk_size_chars: int | None = None
     chunk_overlap_chars: int | None = None
@@ -220,21 +245,23 @@ def upload_document(file: Annotated[UploadFile, File()]) -> dict[str, Any]:
     try:
         content = file.file.read()
         temp_path.write_bytes(content)
-        result = index_document(
-            temp_path,
-            original_name,
-            chunk_size=chunk_size_chars,
-            chunk_overlap=chunk_overlap_chars,
-        )
+        validate_pdf(temp_path, len(content))
+        sha = file_sha256(temp_path)
     except CorruptPdfError as exc:
         try:
             sha = file_sha256(temp_path)
             size_kb = max(1, (len(content) + 1023) // 1024) if content else 0
             with get_session() as session:
-                existing = session.scalar(select(Document).where(Document.sha256 == sha))
+                existing = session.scalar(
+                    select(Document).where(
+                        Document.user_id == current_user.user_id,
+                        Document.sha256 == sha,
+                    )
+                )
                 if existing is None:
                     session.add(
                         Document(
+                            user_id=current_user.user_id,
                             file_name=original_name,
                             sha256=sha,
                             file_size_kb=size_kb,
@@ -253,52 +280,114 @@ def upload_document(file: Annotated[UploadFile, File()]) -> dict[str, Any]:
     finally:
         file.file.close()
 
-    if result.get("duplicate"):
-        _safe_unlink(temp_path)
-        return {
-            "doc_id": result["doc_id"],
-            "file_name": result["file_name"],
-            "page_count": result["page_count"],
-            "status": result["status"],
-            "duplicate": True,
-            "ocr_pages_count": result.get("ocr_pages_count", 0),
-            "low_confidence_pages_count": result.get("low_confidence_pages_count", 0),
-        }
-
-    if result.get("status") == "failed":
-        _safe_unlink(temp_path)
-        logger.error(
-            "Document indexing failed for '%s': %s",
-            original_name,
-            result.get("error_message"),
+    size_kb = max(1, (len(content) + 1023) // 1024) if content else 0
+    with get_session() as session:
+        existing = session.scalar(
+            select(Document).where(
+                Document.user_id == current_user.user_id,
+                Document.sha256 == sha,
+            )
         )
+        if existing is not None and existing.status != "failed":
+            _safe_unlink(temp_path)
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={
+                    "doc_id": existing.doc_id,
+                    "file_name": existing.file_name,
+                    "page_count": existing.page_count,
+                    "status": existing.status,
+                    "duplicate": True,
+                },
+            )
+
+        if existing is not None:
+            session.execute(delete(Chunk).where(Chunk.doc_id == existing.doc_id))
+            session.execute(delete(Page).where(Page.doc_id == existing.doc_id))
+            existing.file_name = original_name
+            existing.status = "processing"
+            existing.error_message = None
+            existing.page_count = 0
+            session.flush()
+            doc_id = existing.doc_id
+        else:
+            doc = Document(
+                user_id=current_user.user_id,
+                file_name=original_name,
+                sha256=sha,
+                file_size_kb=size_kb,
+                page_count=0,
+                status="processing",
+            )
+            session.add(doc)
+            session.flush()
+            doc_id = doc.doc_id
+
+    try:
+        job = enqueue_ingest_job(
+            str(temp_path),
+            original_name,
+            doc_id=doc_id,
+            user_id=current_user.user_id,
+            chunk_size=chunk_size_chars,
+            chunk_overlap=chunk_overlap_chars,
+        )
+    except Exception as exc:
+        logger.exception("Failed to enqueue ingestion job for doc_id=%s", doc_id)
+        _safe_unlink(temp_path)
+        with get_session() as session:
+            db_doc = session.get(Document, doc_id)
+            if db_doc is not None:
+                db_doc.status = "failed"
+                db_doc.error_message = "Background queue unavailable."
         raise HTTPException(
             status_code=503,
-            detail="Document indexing is temporarily unavailable due to an upstream embedding or configuration error.",
-        )
+            detail="Background indexing queue is temporarily unavailable.",
+        ) from exc
 
-    _safe_unlink(temp_path)
     return {
-        "doc_id": result["doc_id"],
-        "file_name": result["file_name"],
-        "page_count": result["page_count"],
-        "status": result["status"],
-        "duplicate": False,
-        "ocr_pages_count": result.get("ocr_pages_count", 0),
-        "low_confidence_pages_count": result.get("low_confidence_pages_count", 0),
+        "doc_id": doc_id,
+        "job_id": job.id,
+        "status": "processing",
+    }
+
+
+@app.get("/jobs/{job_id}")
+def get_ingest_job_status(
+    job_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    """Return status ('queued'|'started'|'finished'|'failed') for the current user's job."""
+    job_info = get_job_status(job_id)
+    if job_info is None or job_info.get("user_id") != current_user.user_id:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return {
+        "job_id": job_info["job_id"],
+        "status": job_info["status"],
+        "error": job_info["error"],
+        "doc_id": job_info["doc_id"],
     }
 
 
 @app.get("/documents")
-def list_documents() -> list[dict[str, Any]]:
-    """List indexed documents with status, page, chunk, and OCR counts."""
+def list_documents(
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> list[dict[str, Any]]:
+    """List the authenticated user's indexed documents with status, page, chunk, and OCR counts."""
     with get_session() as session:
         docs = session.scalars(
-            select(Document).order_by(Document.uploaded_at.desc())
+            select(Document)
+            .where(Document.user_id == current_user.user_id)
+            .order_by(Document.uploaded_at.desc())
         ).all()
+        doc_ids = [d.doc_id for d in docs]
+        if not doc_ids:
+            return []
         chunk_counts = dict(
             session.execute(
-                select(Chunk.doc_id, func.count(Chunk.chunk_id)).group_by(Chunk.doc_id)
+                select(Chunk.doc_id, func.count(Chunk.chunk_id))
+                .where(Chunk.doc_id.in_(doc_ids))
+                .group_by(Chunk.doc_id)
             ).all()
         )
         ocr_rows = session.execute(
@@ -306,7 +395,9 @@ def list_documents() -> list[dict[str, Any]]:
                 Page.doc_id,
                 func.sum(case((Page.ocr_used.is_(True), 1), else_=0)),
                 func.sum(case((Page.low_confidence.is_(True), 1), else_=0)),
-            ).group_by(Page.doc_id)
+            )
+            .where(Page.doc_id.in_(doc_ids))
+            .group_by(Page.doc_id)
         ).all()
         ocr_stats = {
             doc_id: (int(ocr_cnt or 0), int(low_cnt or 0))
@@ -330,11 +421,19 @@ def list_documents() -> list[dict[str, Any]]:
 
 
 @app.get("/documents/{doc_id}/file")
-def download_document_file(doc_id: str) -> FileResponse:
-    """Serve the stored PDF file inline for page-level viewing."""
+def download_document_file(
+    doc_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> FileResponse:
+    """Serve the authenticated user's stored PDF file inline for page-level viewing."""
     settings = get_settings()
     with get_session() as session:
-        doc = session.get(Document, doc_id)
+        doc = session.scalar(
+            select(Document).where(
+                Document.doc_id == doc_id,
+                Document.user_id == current_user.user_id,
+            )
+        )
         if doc is None:
             raise HTTPException(status_code=404, detail="Document not found.")
         file_name = doc.file_name
@@ -353,14 +452,20 @@ def download_document_file(doc_id: str) -> FileResponse:
 
 
 @app.get("/citations/{chunk_id}/image")
-def get_citation_image(chunk_id: str) -> Response:
+def get_citation_image(
+    chunk_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> Response:
     """Return a 150 DPI PNG of the citation page with the chunk snippet highlighted."""
     with get_session() as session:
         row = session.execute(
             select(Chunk, Document, Page)
             .join(Document, Document.doc_id == Chunk.doc_id)
             .join(Page, Page.page_id == Chunk.page_id)
-            .where(Chunk.chunk_id == chunk_id)
+            .where(
+                Chunk.chunk_id == chunk_id,
+                Document.user_id == current_user.user_id,
+            )
         ).first()
         if row is None:
             raise HTTPException(status_code=404, detail="Citation chunk not found.")
@@ -397,11 +502,19 @@ def get_citation_image(chunk_id: str) -> Response:
 
 
 @app.post("/documents/{doc_id}/reindex")
-def reindex_document(doc_id: str) -> dict[str, Any]:
-    """Re-index an existing stored PDF using current chunking settings."""
+def reindex_document(
+    doc_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    """Re-index an existing stored PDF owned by the current user."""
     settings = get_settings()
     with get_session() as session:
-        doc = session.get(Document, doc_id)
+        doc = session.scalar(
+            select(Document).where(
+                Document.doc_id == doc_id,
+                Document.user_id == current_user.user_id,
+            )
+        )
         if doc is None:
             raise HTTPException(status_code=404, detail="Document not found.")
         file_name = doc.file_name
@@ -416,16 +529,22 @@ def reindex_document(doc_id: str) -> dict[str, Any]:
         )
 
     with get_session() as session:
-        existing_doc = session.get(Document, doc_id)
+        existing_doc = session.scalar(
+            select(Document).where(
+                Document.doc_id == doc_id,
+                Document.user_id == current_user.user_id,
+            )
+        )
         if existing_doc is not None:
             other_with_same_name = session.scalar(
                 select(func.count(Document.doc_id)).where(
+                    Document.user_id == current_user.user_id,
                     Document.file_name == file_name,
                     Document.doc_id != doc_id,
                 )
             )
             if not other_with_same_name:
-                delete_by_file_name(file_name)
+                delete_by_file_name(file_name, user_id=current_user.user_id)
             session.delete(existing_doc)
 
     chunk_size_chars: int | None = None
@@ -439,6 +558,7 @@ def reindex_document(doc_id: str) -> dict[str, Any]:
     result = index_document(
         pdf_path,
         file_name,
+        user_id=current_user.user_id,
         chunk_size=chunk_size_chars,
         chunk_overlap=chunk_overlap_chars,
     )
@@ -458,23 +578,32 @@ def reindex_document(doc_id: str) -> dict[str, Any]:
 
 
 @app.delete("/documents/{doc_id}")
-def remove_document(doc_id: str) -> dict[str, Any]:
-    """Delete a document, its Chroma vectors, and its SQLite rows."""
+def remove_document(
+    doc_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    """Delete a document owned by the current user along with its vectors and files."""
     settings = get_settings()
     with get_session() as session:
-        doc = session.get(Document, doc_id)
+        doc = session.scalar(
+            select(Document).where(
+                Document.doc_id == doc_id,
+                Document.user_id == current_user.user_id,
+            )
+        )
         if doc is None:
             raise HTTPException(status_code=404, detail="Document not found.")
 
         file_name = doc.file_name
         other_with_same_name = session.scalar(
             select(func.count(Document.doc_id)).where(
+                Document.user_id == current_user.user_id,
                 Document.file_name == file_name,
                 Document.doc_id != doc_id,
             )
         )
         if not other_with_same_name:
-            delete_by_file_name(file_name)
+            delete_by_file_name(file_name, user_id=current_user.user_id)
 
         session.delete(doc)
 
@@ -482,23 +611,19 @@ def remove_document(doc_id: str) -> dict[str, Any]:
     rebuild_keyword_index()
     upload_dir = Path(settings.upload_dir)
     _safe_unlink(upload_dir / f"{doc_id}.pdf")
-    if upload_dir.exists():
-        suffix = f"_{file_name}"
-        for stored_file in upload_dir.iterdir():
-            if stored_file.is_file() and stored_file.name.endswith(suffix):
-                _safe_unlink(stored_file)
 
     return {"deleted": True, "doc_id": doc_id}
 
 
 @app.post("/sessions")
 def create_session(
+    current_user: Annotated[User, Depends(get_current_user)],
     body: Annotated[SessionCreateRequest | None, Body()] = None,
 ) -> dict[str, Any]:
-    """Create a new chat session and return its session_id."""
+    """Create a new chat session owned by the authenticated user."""
     title = body.title.strip() if body and body.title.strip() else "New chat"
     with get_session() as session:
-        chat_session = ChatSession(title=title)
+        chat_session = ChatSession(user_id=current_user.user_id, title=title)
         session.add(chat_session)
         session.flush()
         return {
@@ -509,10 +634,18 @@ def create_session(
 
 
 @app.get("/sessions/{session_id}")
-def get_session_details(session_id: str) -> dict[str, Any]:
-    """Return metadata for a chat session."""
+def get_session_details(
+    session_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    """Return metadata for a chat session owned by the current user."""
     with get_session() as session:
-        chat_session = session.get(ChatSession, session_id)
+        chat_session = session.scalar(
+            select(ChatSession).where(
+                ChatSession.session_id == session_id,
+                ChatSession.user_id == current_user.user_id,
+            )
+        )
         if chat_session is None:
             raise HTTPException(status_code=404, detail="Chat session not found.")
         return {
@@ -523,13 +656,22 @@ def get_session_details(session_id: str) -> dict[str, Any]:
 
 
 @app.patch("/sessions/{session_id}")
-def rename_session(session_id: str, body: SessionUpdateRequest) -> dict[str, Any]:
-    """Rename a chat session title."""
+def rename_session(
+    session_id: str,
+    body: SessionUpdateRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    """Rename a chat session title owned by the current user."""
     title = body.title.strip()
     if not title:
         raise HTTPException(status_code=422, detail="Session title must not be empty.")
     with get_session() as session:
-        chat_session = session.get(ChatSession, session_id)
+        chat_session = session.scalar(
+            select(ChatSession).where(
+                ChatSession.session_id == session_id,
+                ChatSession.user_id == current_user.user_id,
+            )
+        )
         if chat_session is None:
             raise HTTPException(status_code=404, detail="Chat session not found.")
         chat_session.title = title
@@ -542,8 +684,11 @@ def rename_session(session_id: str, body: SessionUpdateRequest) -> dict[str, Any
 
 
 @app.post("/ask")
-def ask_question(body: AskRequest) -> dict[str, Any]:
-    """Persist a user question, run RAG with refusal/citations, and log the result."""
+def ask_question(
+    body: AskRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    """Persist a user question, run user-isolated RAG with refusal/citations, and log the result."""
     settings = get_settings()
     effective = _current_settings_payload()
     resolved_top_k = body.top_k if body.top_k is not None else effective["top_k"]
@@ -555,7 +700,12 @@ def ask_question(body: AskRequest) -> dict[str, Any]:
     resolved_model = effective["model_name"]
 
     with get_session() as session:
-        chat_session = session.get(ChatSession, body.session_id)
+        chat_session = session.scalar(
+            select(ChatSession).where(
+                ChatSession.session_id == body.session_id,
+                ChatSession.user_id == current_user.user_id,
+            )
+        )
         if chat_session is None:
             raise HTTPException(status_code=404, detail="Chat session not found.")
 
@@ -565,6 +715,7 @@ def ask_question(body: AskRequest) -> dict[str, Any]:
             file_name=body.file_name,
             k=resolved_top_k,
             score_threshold=resolved_threshold,
+            user_id=current_user.user_id,
             model_name=resolved_model,
         )
     except (ValueError, AnthropicAPIError, OpenAIAPIError, httpx.HTTPError) as exc:
@@ -735,7 +886,11 @@ def _persist_ask_result(
 
 
 @app.post("/ask/stream")
-async def ask_question_stream(body: AskRequest, request: Request) -> StreamingResponse:
+async def ask_question_stream(
+    body: AskRequest,
+    request: Request,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> StreamingResponse:
     """Stream RAG sources, token deltas, and final metadata as Server-Sent Events."""
     settings = get_settings()
     effective = _current_settings_payload()
@@ -749,7 +904,12 @@ async def ask_question_stream(body: AskRequest, request: Request) -> StreamingRe
     excerpt_limit = settings.source_excerpt_chars
 
     with get_session() as session:
-        chat_session = session.get(ChatSession, body.session_id)
+        chat_session = session.scalar(
+            select(ChatSession).where(
+                ChatSession.session_id == body.session_id,
+                ChatSession.user_id == current_user.user_id,
+            )
+        )
         if chat_session is None:
             raise HTTPException(status_code=404, detail="Chat session not found.")
 
@@ -759,6 +919,7 @@ async def ask_question_stream(body: AskRequest, request: Request) -> StreamingRe
             file_name=body.file_name,
             k=resolved_top_k,
             score_threshold=resolved_threshold,
+            user_id=current_user.user_id,
             model_name=resolved_model,
         )
         try:
@@ -848,10 +1009,21 @@ async def ask_question_stream(body: AskRequest, request: Request) -> StreamingRe
 
 
 @app.post("/messages/{message_id}/feedback")
-def update_feedback(message_id: str, body: FeedbackRequest) -> dict[str, str]:
-    """Update thumbs up/down/none feedback for a chat message."""
+def update_feedback(
+    message_id: str,
+    body: FeedbackRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, str]:
+    """Update thumbs up/down/none feedback for a message owned by the current user."""
     with get_session() as session:
-        message = session.get(Message, message_id)
+        message = session.scalar(
+            select(Message)
+            .join(ChatSession, ChatSession.session_id == Message.session_id)
+            .where(
+                Message.message_id == message_id,
+                ChatSession.user_id == current_user.user_id,
+            )
+        )
         if message is None:
             raise HTTPException(status_code=404, detail="Message not found.")
         message.feedback = body.feedback
@@ -860,10 +1032,18 @@ def update_feedback(message_id: str, body: FeedbackRequest) -> dict[str, str]:
 
 
 @app.get("/sessions/{session_id}/messages")
-def get_session_messages(session_id: str) -> list[dict[str, Any]]:
-    """Return ordered message history for a chat session."""
+def get_session_messages(
+    session_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> list[dict[str, Any]]:
+    """Return ordered message history for a chat session owned by the current user."""
     with get_session() as session:
-        chat_session = session.get(ChatSession, session_id)
+        chat_session = session.scalar(
+            select(ChatSession).where(
+                ChatSession.session_id == session_id,
+                ChatSession.user_id == current_user.user_id,
+            )
+        )
         if chat_session is None:
             raise HTTPException(status_code=404, detail="Chat session not found.")
 
@@ -887,13 +1067,18 @@ def get_session_messages(session_id: str) -> list[dict[str, Any]]:
 
 
 @app.get("/settings")
-def get_runtime_settings() -> dict[str, Any]:
+def get_runtime_settings(
+    _current_user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
     """Return effective RAG and UI display settings."""
     return _current_settings_payload()
 
 
 @app.put("/settings")
-def update_runtime_settings(body: SettingsUpdateRequest) -> dict[str, Any]:
+def update_runtime_settings(
+    body: SettingsUpdateRequest,
+    _current_user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
     """Update runtime RAG and UI display settings."""
     updates = body.model_dump(exclude_none=True)
     _runtime_overrides.update(updates)
@@ -901,34 +1086,68 @@ def update_runtime_settings(body: SettingsUpdateRequest) -> dict[str, Any]:
 
 
 @app.post("/data/clear")
-def clear_all_data() -> dict[str, bool]:
-    """Delete all documents, vectors, sessions, messages, logs, and uploaded PDFs."""
+def clear_all_data(
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, bool]:
+    """Delete all documents, vectors, sessions, messages, logs, and files for the current user."""
     settings = get_settings()
     collection = get_collection()
-    existing_ids = (collection.get(include=[]) or {}).get("ids") or []
+    user_vectors = collection.get(where={"user_id": current_user.user_id}, include=[]) or {}
+    existing_ids = user_vectors.get("ids") or []
     if existing_ids:
         collection.delete(ids=existing_ids)
 
     with get_session() as session:
-        session.execute(delete(Retrieval))
-        session.execute(delete(QueryLog))
-        session.execute(delete(Message))
-        session.execute(delete(ChatSession))
-        session.execute(delete(Chunk))
-        session.execute(delete(Page))
-        session.execute(delete(Document))
+        user_doc_ids = list(
+            session.scalars(
+                select(Document.doc_id).where(Document.user_id == current_user.user_id)
+            ).all()
+        )
+        user_session_ids = list(
+            session.scalars(
+                select(ChatSession.session_id).where(
+                    ChatSession.user_id == current_user.user_id
+                )
+            ).all()
+        )
+        if user_session_ids:
+            msg_ids = list(
+                session.scalars(
+                    select(Message.message_id).where(Message.session_id.in_(user_session_ids))
+                ).all()
+            )
+            if msg_ids:
+                query_ids = list(
+                    session.scalars(
+                        select(QueryLog.query_id).where(QueryLog.message_id.in_(msg_ids))
+                    ).all()
+                )
+                if query_ids:
+                    session.execute(delete(Retrieval).where(Retrieval.query_id.in_(query_ids)))
+                    session.execute(delete(QueryLog).where(QueryLog.query_id.in_(query_ids)))
+                session.execute(delete(Message).where(Message.message_id.in_(msg_ids)))
+            session.execute(
+                delete(ChatSession).where(ChatSession.session_id.in_(user_session_ids))
+            )
+        if user_doc_ids:
+            session.execute(delete(Chunk).where(Chunk.doc_id.in_(user_doc_ids)))
+            session.execute(delete(Page).where(Page.doc_id.in_(user_doc_ids)))
+            session.execute(delete(Document).where(Document.doc_id.in_(user_doc_ids)))
 
     upload_dir = Path(settings.upload_dir)
-    if upload_dir.exists():
-        for stored_file in upload_dir.iterdir():
-            if stored_file.is_file():
-                _safe_unlink(stored_file)
+    page_images_dir = Path(settings.page_images_dir)
+    for did in user_doc_ids:
+        _safe_unlink(upload_dir / f"{did}.pdf")
+        shutil.rmtree(page_images_dir / did, ignore_errors=True)
+    rebuild_keyword_index()
 
     return {"cleared": True}
 
 
 @app.get("/evaluation")
-def get_evaluation_results() -> dict[str, Any]:
+def get_evaluation_results(
+    _current_user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
     """Return the latest evaluation summary and per-question CSV results if present."""
     settings = get_settings()
     results_dir = Path(settings.eval_results_dir)
@@ -954,6 +1173,7 @@ def get_evaluation_results() -> dict[str, Any]:
 
 @app.post("/evaluation/run")
 def trigger_evaluation(
+    _current_user: Annotated[User, Depends(get_current_user)],
     body: Annotated[EvalRunRequest | None, Body()] = None,
 ) -> dict[str, Any]:
     """Run the chunk-size evaluation suite and return summary and detailed results."""

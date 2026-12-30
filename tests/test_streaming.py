@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
+import fakeredis
 import pymupdf
 import pytest
 from fastapi.testclient import TestClient
@@ -13,6 +14,9 @@ from sqlalchemy import func, select
 
 from app.db import Message, get_session, init_db
 from app.main import _runtime_overrides, app
+from app.worker import configure_worker
+
+TEST_JWT_SECRET = "streaming-test-jwt-secret-32-chars-min!!"
 
 
 def _make_pdf_bytes(page_texts: list[str]) -> bytes:
@@ -75,6 +79,7 @@ def stream_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("CHROMA_COLLECTION", "docs")
     monkeypatch.setenv("UPLOAD_DIR", str(upload_dir))
     monkeypatch.setenv("PAGE_IMAGES_DIR", str(page_images_dir))
+    monkeypatch.setenv("JWT_SECRET", TEST_JWT_SECRET)
     monkeypatch.setenv("LLM_PROVIDER", "anthropic")
     monkeypatch.setenv("MODEL_NAME", "claude-test-model")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
@@ -127,11 +132,20 @@ def stream_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         lambda api_key=None: SimpleNamespace(messages=_FakeMessages()),
     )
 
+    configure_worker(connection=fakeredis.FakeRedis(), is_async=False)
     _runtime_overrides.clear()
     init_db(db_url)
-    with TestClient(app) as client:
-        yield client, state, db_url
-    _runtime_overrides.clear()
+    try:
+        with TestClient(app) as client:
+            client.post("/auth/register", json={"email": "st@example.com", "password": "password123"})
+            token = client.post(
+                "/auth/login", json={"email": "st@example.com", "password": "password123"}
+            ).json()["access_token"]
+            client.headers.update({"Authorization": f"Bearer {token}"})
+            yield client, state, db_url
+    finally:
+        configure_worker(connection=None, is_async=None)
+        _runtime_overrides.clear()
 
 
 def test_stream_events_arrive_in_order_and_persist_after_done(stream_env) -> None:
@@ -143,7 +157,7 @@ def test_stream_events_arrive_in_order_and_persist_after_done(stream_env) -> Non
             "/documents",
             files={"file": ("Leave.pdf", pdf_bytes, "application/pdf")},
         ).status_code
-        == 200
+        == 202
     )
     sid = client.post("/sessions").json()["session_id"]
 
@@ -197,7 +211,7 @@ def test_stream_refusal_emits_no_tokens_and_never_calls_llm(stream_env) -> None:
             "/documents",
             files={"file": ("Leave.pdf", pdf_bytes, "application/pdf")},
         ).status_code
-        == 200
+        == 202
     )
     sid = client.post("/sessions").json()["session_id"]
 
@@ -225,7 +239,7 @@ def test_stream_error_does_not_save_assistant_message(stream_env) -> None:
             "/documents",
             files={"file": ("Leave.pdf", pdf_bytes, "application/pdf")},
         ).status_code
-        == 200
+        == 202
     )
     sid = client.post("/sessions").json()["session_id"]
 

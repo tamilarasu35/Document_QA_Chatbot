@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
+import fakeredis
 import pymupdf
 import pytest
 from fastapi.testclient import TestClient
@@ -12,6 +13,9 @@ from sqlalchemy import func, select
 from app.db import Chunk, Document, Page, QueryLog, get_session, init_db
 from app.main import _runtime_overrides, app
 from app.vector_store import query as vector_query
+from app.worker import configure_worker
+
+TEST_JWT_SECRET = "scenarios-test-jwt-secret-key-32-chars-min"
 
 
 def _make_pdf(page_texts: list[str], *, fontfile: str | None = None) -> bytes:
@@ -67,6 +71,7 @@ def qa_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("CHROMA_COLLECTION", "docs")
     monkeypatch.setenv("UPLOAD_DIR", str(upload_dir))
     monkeypatch.setenv("PAGE_IMAGES_DIR", str(page_images_dir))
+    monkeypatch.setenv("JWT_SECRET", TEST_JWT_SECRET)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "qa-anthropic-key")
     monkeypatch.setenv("OPENAI_API_KEY", "qa-openai-key")
     monkeypatch.setenv("SCORE_THRESHOLD", "0.35")
@@ -94,11 +99,20 @@ def qa_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         lambda api_key=None: SimpleNamespace(messages=_FakeMessages()),
     )
 
+    configure_worker(connection=fakeredis.FakeRedis(), is_async=False)
     _runtime_overrides.clear()
     init_db(db_url)
-    with TestClient(app) as client:
-        yield client, state, db_url, chroma_dir
-    _runtime_overrides.clear()
+    try:
+        with TestClient(app) as client:
+            client.post("/auth/register", json={"email": "qa@example.com", "password": "password123"})
+            token = client.post(
+                "/auth/login", json={"email": "qa@example.com", "password": "password123"}
+            ).json()["access_token"]
+            client.headers.update({"Authorization": f"Bearer {token}"})
+            yield client, state, db_url, chroma_dir
+    finally:
+        configure_worker(connection=None, is_async=None)
+        _runtime_overrides.clear()
 
 
 def _upload(client: TestClient, name: str, pdf_bytes: bytes):
@@ -116,8 +130,8 @@ def test_single_and_multi_doc_citations_and_filter(qa_env) -> None:
             "Remote work policy: employees may work from home up to 3 days per week.",
         ]
     )
-    assert _upload(client, "Leave.pdf", leave_pdf).status_code == 200
-    assert _upload(client, "Remote.pdf", remote_pdf).status_code == 200
+    assert _upload(client, "Leave.pdf", leave_pdf).status_code == 202
+    assert _upload(client, "Remote.pdf", remote_pdf).status_code == 202
 
     sid = client.post("/sessions").json()["session_id"]
 
@@ -157,7 +171,7 @@ def test_refusals_and_reworded_question(qa_env) -> None:
     """Scenarios 4-6: off-topic refusal, missing fact refusal, and reworded query hit."""
     client, state, _db_url, _chroma = qa_env
     hr_pdf = _make_pdf(["HR Leave Policy: employees receive 20 days of paid annual leave."])
-    assert _upload(client, "HR.pdf", hr_pdf).status_code == 200
+    assert _upload(client, "HR.pdf", hr_pdf).status_code == 202
     sid = client.post("/sessions").json()["session_id"]
 
     # 4. Off-topic question against HR documents
@@ -233,8 +247,8 @@ def test_validation_and_upload_error_scenarios(
     monkeypatch.setenv("OCR_ENABLED", "false")
     scanned_pdf = _make_pdf(["", ""])
     r_scan = _upload(client, "scanned.pdf", scanned_pdf)
-    assert r_scan.status_code == 200
-    assert r_scan.json()["status"] == "ready"
+    assert r_scan.status_code == 202
+    assert client.get(f"/jobs/{r_scan.json()['job_id']}").json()["status"] == "finished"
     with get_session(db_url) as session:
         scan_doc = session.scalar(select(Document).where(Document.file_name == "scanned.pdf"))
         assert scan_doc is not None
@@ -285,7 +299,7 @@ def test_duplicate_delete_and_concurrent_uploads(qa_env) -> None:
     with ThreadPoolExecutor(max_workers=2) as pool:
         statuses = list(pool.map(_upload_one, [("ConcurrentA.pdf", pdf_a), ("ConcurrentB.pdf", pdf_b)]))
 
-    assert statuses == [200, 200]
+    assert statuses == [202, 202]
     assert len(client.get("/documents").json()) == 2
     state["reply"] = "Both docs indexed [S1]."
 
@@ -303,15 +317,15 @@ def test_missing_key_embedding_retry_invalid_citation_and_unicode(
     monkeypatch.setattr("app.embeddings.embed_texts", _fail_embed)
     pdf_leave = _make_pdf(["Leave policy grants 20 days of annual leave."])
     r_fail = _upload(client, "RetryLeave.pdf", pdf_leave)
-    assert r_fail.status_code == 503
+    assert r_fail.status_code == 202
     failed_docs = [d for d in client.get("/documents").json() if d["file_name"] == "RetryLeave.pdf"]
     assert failed_docs and failed_docs[0]["status"] == "failed"
 
     monkeypatch.setattr("app.embeddings.embed_texts", _semantic_embed)
     r_retry = _upload(client, "RetryLeave.pdf", pdf_leave)
-    assert r_retry.status_code == 200
-    assert r_retry.json()["status"] == "ready"
-    assert r_retry.json()["duplicate"] is False
+    assert r_retry.status_code == 202
+    retried_docs = [d for d in client.get("/documents").json() if d["file_name"] == "RetryLeave.pdf"]
+    assert retried_docs and retried_docs[0]["status"] == "ready"
 
     # 17. Missing ANTHROPIC_API_KEY -> 503 with safe message, app keeps running
     sid = client.post("/sessions").json()["session_id"]
@@ -338,7 +352,7 @@ def test_missing_key_embedding_retry_invalid_citation_and_unicode(
         else "Café résumé naïve: employés reçoivent 20 jours de congé annuel."
     )
     unicode_pdf = _make_pdf([tamil_text], fontfile=str(nirmala) if nirmala.is_file() else None)
-    assert _upload(client, "Tamil_Policy.pdf", unicode_pdf).status_code == 200
+    assert _upload(client, "Tamil_Policy.pdf", unicode_pdf).status_code == 202
     state["reply"] = f"{tamil_text} [S1]"
     r_uni = client.post(
         "/ask",
@@ -354,7 +368,7 @@ def test_feedback_persistence_restart_and_query_logs(
     """Scenarios 21-23: feedback up/down, chat history survival across restart, and query_logs."""
     client, state, db_url, _chroma = qa_env
     pdf = _make_pdf(["Annual leave is 20 days."])
-    assert _upload(client, "Policy.pdf", pdf).status_code == 200
+    assert _upload(client, "Policy.pdf", pdf).status_code == 202
     sid = client.post("/sessions").json()["session_id"]
 
     state["reply"] = "Annual leave is 20 days [S1]."
@@ -367,7 +381,10 @@ def test_feedback_persistence_restart_and_query_logs(
 
     # 22. History survives page refresh & simulated server restart (new TestClient)
     with TestClient(app) as restarted_client:
-        history = restarted_client.get(f"/sessions/{sid}/messages").json()
+        history = restarted_client.get(
+            f"/sessions/{sid}/messages",
+            headers=client.headers,
+        ).json()
         assert len(history) == 4
         feedbacks = {m["message_id"]: m["feedback"] for m in history}
         assert feedbacks[ask1["message_id"]] == "up"

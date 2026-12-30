@@ -3,6 +3,7 @@
 import io
 from pathlib import Path
 
+import fakeredis
 import pymupdf
 import pytest
 from fastapi.testclient import TestClient
@@ -12,8 +13,10 @@ from sqlalchemy import select
 from app.db import Chunk, get_session, init_db
 from app.highlight import render_highlight, render_highlight_with_status
 from app.main import _runtime_overrides, app
+from app.worker import configure_worker
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+TEST_JWT_SECRET = "highlight-test-jwt-secret-32-chars-min!!"
 
 
 def _make_pdf_bytes(page_texts: list[str]) -> bytes:
@@ -49,14 +52,24 @@ def highlight_env(
     monkeypatch.setenv("CHROMA_COLLECTION", "docs")
     monkeypatch.setenv("UPLOAD_DIR", str(upload_dir))
     monkeypatch.setenv("PAGE_IMAGES_DIR", str(page_images_dir))
+    monkeypatch.setenv("JWT_SECRET", TEST_JWT_SECRET)
     monkeypatch.setenv("OCR_ENABLED", "false")
     monkeypatch.setattr("app.embeddings.embed_texts", _fake_embed)
 
+    configure_worker(connection=fakeredis.FakeRedis(), is_async=False)
     _runtime_overrides.clear()
     init_db(db_url)
-    with TestClient(app) as client:
-        yield client, db_url, upload_dir, page_images_dir
-    _runtime_overrides.clear()
+    try:
+        with TestClient(app) as client:
+            client.post("/auth/register", json={"email": "hl@example.com", "password": "password123"})
+            token = client.post(
+                "/auth/login", json={"email": "hl@example.com", "password": "password123"}
+            ).json()["access_token"]
+            client.headers.update({"Authorization": f"Bearer {token}"})
+            yield client, db_url, upload_dir, page_images_dir
+    finally:
+        configure_worker(connection=None, is_async=None)
+        _runtime_overrides.clear()
 
 
 def test_citation_highlight_returns_png_without_approximate_header(
@@ -72,7 +85,7 @@ def test_citation_highlight_returns_png_without_approximate_header(
         "/documents",
         files={"file": ("Policy.pdf", pdf_bytes, "application/pdf")},
     )
-    assert up_resp.status_code == 200
+    assert up_resp.status_code == 202
     doc_id = up_resp.json()["doc_id"]
     stored_pdf = upload_dir / f"{doc_id}.pdf"
     assert stored_pdf.is_file()

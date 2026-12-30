@@ -138,6 +138,7 @@ def ask(
     k: int | None = None,
     score_threshold: float | None = None,
     mode: str | None = None,
+    user_id: str | None = None,
     model_name: str | None = None,
     retrieve_fn: Callable[..., list[dict[str, Any]]] | None = None,
     client: Any | None = None,
@@ -162,6 +163,8 @@ def ask(
         extra_kwargs: dict[str, Any] = {}
         if mode is not None:
             extra_kwargs["mode"] = mode
+        if user_id is not None:
+            extra_kwargs["user_id"] = user_id
         if embed_fn is not None:
             extra_kwargs["embed_fn"] = embed_fn
         if persist_dir is not None:
@@ -351,6 +354,7 @@ def stream_ask(
     k: int | None = None,
     score_threshold: float | None = None,
     mode: str | None = None,
+    user_id: str | None = None,
     model_name: str | None = None,
     retrieve_fn: Callable[..., list[dict[str, Any]]] | None = None,
     client: Any | None = None,
@@ -375,6 +379,8 @@ def stream_ask(
         extra_kwargs: dict[str, Any] = {}
         if mode is not None:
             extra_kwargs["mode"] = mode
+        if user_id is not None:
+            extra_kwargs["user_id"] = user_id
         if embed_fn is not None:
             extra_kwargs["embed_fn"] = embed_fn
         if persist_dir is not None:

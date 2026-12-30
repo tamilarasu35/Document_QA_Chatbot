@@ -188,6 +188,9 @@ def index_document(
     file_name: str,
     embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
     *,
+    user_id: str | None = None,
+    doc_id: str | None = None,
+    cleanup_source: bool = False,
     database_url: str | None = None,
     chroma_dir: str | Path | None = None,
     collection_name: str | None = None,
@@ -205,63 +208,99 @@ def index_document(
     sha = file_sha256(file_path)
 
     with get_session(database_url) as session:
-        existing = session.scalar(select(Document).where(Document.sha256 == sha))
-        if existing is not None:
-            if existing.status != "failed":
-                existing_chunks = (
-                    session.scalar(
-                        select(func.count(Chunk.chunk_id)).where(
-                            Chunk.doc_id == existing.doc_id
-                        )
-                    )
-                    or 0
+        if doc_id is not None:
+            existing = session.get(Document, doc_id)
+            if existing is None:
+                size_kb = max(1, (size_bytes + 1023) // 1024) if size_bytes > 0 else 0
+                doc = Document(
+                    doc_id=doc_id,
+                    user_id=user_id,
+                    file_name=file_name,
+                    sha256=sha,
+                    file_size_kb=size_kb,
+                    page_count=0,
+                    status="processing",
                 )
-                ocr_cnt = (
-                    session.scalar(
-                        select(func.count(Page.page_id)).where(
-                            Page.doc_id == existing.doc_id,
-                            Page.ocr_used.is_(True),
-                        )
-                    )
-                    or 0
-                )
-                low_cnt = (
-                    session.scalar(
-                        select(func.count(Page.page_id)).where(
-                            Page.doc_id == existing.doc_id,
-                            Page.low_confidence.is_(True),
-                        )
-                    )
-                    or 0
-                )
-                return _document_to_dict(
-                    existing,
-                    chunk_count=existing_chunks,
-                    duplicate=True,
-                    ocr_pages_count=int(ocr_cnt),
-                    low_confidence_pages_count=int(low_cnt),
-                )
-
-            session.execute(delete(Chunk).where(Chunk.doc_id == existing.doc_id))
-            session.execute(delete(Page).where(Page.doc_id == existing.doc_id))
-            existing.file_name = file_name
-            existing.status = "processing"
-            existing.error_message = None
-            existing.page_count = 0
-            session.flush()
-            doc_id = existing.doc_id
+                session.add(doc)
+                session.flush()
+            else:
+                session.execute(delete(Chunk).where(Chunk.doc_id == existing.doc_id))
+                session.execute(delete(Page).where(Page.doc_id == existing.doc_id))
+                existing.file_name = file_name
+                if user_id is not None:
+                    existing.user_id = user_id
+                existing.sha256 = sha
+                existing.status = "processing"
+                existing.error_message = None
+                existing.page_count = 0
+                session.flush()
+            resolved_doc_id = doc_id
         else:
-            size_kb = max(1, (size_bytes + 1023) // 1024) if size_bytes > 0 else 0
-            doc = Document(
-                file_name=file_name,
-                sha256=sha,
-                file_size_kb=size_kb,
-                page_count=0,
-                status="processing",
-            )
-            session.add(doc)
-            session.flush()
-            doc_id = doc.doc_id
+            dup_stmt = select(Document).where(Document.sha256 == sha)
+            if user_id is not None:
+                dup_stmt = dup_stmt.where(Document.user_id == user_id)
+            else:
+                dup_stmt = dup_stmt.where(Document.user_id.is_(None))
+            existing = session.scalar(dup_stmt)
+            if existing is not None:
+                if existing.status != "failed":
+                    existing_chunks = (
+                        session.scalar(
+                            select(func.count(Chunk.chunk_id)).where(
+                                Chunk.doc_id == existing.doc_id
+                            )
+                        )
+                        or 0
+                    )
+                    ocr_cnt = (
+                        session.scalar(
+                            select(func.count(Page.page_id)).where(
+                                Page.doc_id == existing.doc_id,
+                                Page.ocr_used.is_(True),
+                            )
+                        )
+                        or 0
+                    )
+                    low_cnt = (
+                        session.scalar(
+                            select(func.count(Page.page_id)).where(
+                                Page.doc_id == existing.doc_id,
+                                Page.low_confidence.is_(True),
+                            )
+                        )
+                        or 0
+                    )
+                    return _document_to_dict(
+                        existing,
+                        chunk_count=existing_chunks,
+                        duplicate=True,
+                        ocr_pages_count=int(ocr_cnt),
+                        low_confidence_pages_count=int(low_cnt),
+                    )
+
+                session.execute(delete(Chunk).where(Chunk.doc_id == existing.doc_id))
+                session.execute(delete(Page).where(Page.doc_id == existing.doc_id))
+                existing.file_name = file_name
+                existing.status = "processing"
+                existing.error_message = None
+                existing.page_count = 0
+                session.flush()
+                resolved_doc_id = existing.doc_id
+            else:
+                size_kb = max(1, (size_bytes + 1023) // 1024) if size_bytes > 0 else 0
+                doc = Document(
+                    user_id=user_id,
+                    file_name=file_name,
+                    sha256=sha,
+                    file_size_kb=size_kb,
+                    page_count=0,
+                    status="processing",
+                )
+                session.add(doc)
+                session.flush()
+                resolved_doc_id = doc.doc_id
+
+    doc_id = resolved_doc_id
 
     try:
         settings = get_settings()
@@ -272,6 +311,9 @@ def index_document(
         stored_pdf_path = stored_uploads_dir / f"{doc_id}.pdf"
         if file_path.resolve() != stored_pdf_path.resolve():
             shutil.copy2(file_path, stored_pdf_path)
+            if cleanup_source:
+                file_path.unlink(missing_ok=True)
+            file_path = stored_pdf_path
 
         renderer = render_page_image if render_page_fn is None else render_page_fn
         recognizer = ocr_page if ocr_fn is None else ocr_fn
@@ -315,6 +357,12 @@ def index_document(
                 ocr_errors.append(f"Page {page_num}: {reason}")
 
         chunks = chunk_pages(pages, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+        if user_id is not None:
+            for chunk in chunks:
+                chunk["chunk_id"] = (
+                    f"{doc_id}_p{chunk['page_number']}_c{chunk['chunk_index']}"
+                )
+                chunk["user_id"] = str(user_id)
         embedder = embeddings.embed_texts if embed_fn is None else embed_fn
         vectors = embedder([c["text"] for c in chunks]) if chunks else []
 
@@ -322,6 +370,7 @@ def index_document(
             add_chunks(
                 chunks,
                 vectors,
+                user_id=user_id,
                 persist_dir=chroma_dir,
                 collection_name=collection_name,
             )
@@ -394,6 +443,7 @@ def index_document(
 def delete_document(
     file_name: str,
     *,
+    user_id: str | None = None,
     database_url: str | None = None,
     chroma_dir: str | Path | None = None,
     collection_name: str | None = None,
@@ -401,16 +451,19 @@ def delete_document(
     """Delete a document's vectors from ChromaDB, its DB rows, and page images."""
     settings = get_settings()
     with get_session(database_url) as session:
-        doc_ids = list(
-            session.scalars(select(Document.doc_id).where(Document.file_name == file_name)).all()
-        )
+        stmt = select(Document.doc_id).where(Document.file_name == file_name)
+        if user_id is not None:
+            stmt = stmt.where(Document.user_id == user_id)
+        doc_ids = list(session.scalars(stmt).all())
     vectors_deleted = delete_by_file_name(
         file_name,
+        user_id=user_id,
         persist_dir=chroma_dir,
         collection_name=collection_name,
     )
     documents_deleted = delete_documents_by_file_name(
         file_name,
+        user_id=user_id,
         database_url=database_url,
     )
     for did in doc_ids:

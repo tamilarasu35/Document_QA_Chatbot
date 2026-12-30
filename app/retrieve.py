@@ -106,6 +106,7 @@ def retrieve(
         query_vector,
         k=vec_k,
         file_name=file_name,
+        user_id=user_id,
         persist_dir=persist_dir,
         collection_name=collection_name,
     )

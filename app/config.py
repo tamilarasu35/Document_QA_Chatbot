@@ -85,6 +85,10 @@ class Settings:
     rerank_threshold: float
     rrf_k: int
     candidate_k: int
+    jwt_secret: str
+    jwt_expire_minutes: int
+    redis_url: str
+    rq_queue_name: str
 
 
 def get_settings() -> Settings:
@@ -145,6 +149,10 @@ def get_settings() -> Settings:
         rerank_threshold=_get_float("RERANK_THRESHOLD", 0.0),
         rrf_k=_get_int("RRF_K", 60),
         candidate_k=_get_int("CANDIDATE_K", 20),
+        jwt_secret=_get_str("JWT_SECRET", ""),
+        jwt_expire_minutes=_get_int("JWT_EXPIRE_MINUTES", 1440),
+        redis_url=_get_str("REDIS_URL", "redis://localhost:6379/0"),
+        rq_queue_name=_get_str("RQ_QUEUE_NAME", "ingest"),
     )
 
 

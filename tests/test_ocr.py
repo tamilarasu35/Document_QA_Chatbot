@@ -3,6 +3,7 @@
 import sqlite3
 from pathlib import Path
 
+import fakeredis
 import pymupdf
 import pytesseract
 import pytest
@@ -19,6 +20,9 @@ from app.ocr import (
     ocr_page,
     render_page_image,
 )
+from app.worker import configure_worker
+
+TEST_JWT_SECRET = "ocr-test-jwt-secret-key-at-least-32-chars!"
 
 
 def _make_pdf(path: Path, page_texts: list[str]) -> Path:
@@ -191,14 +195,28 @@ def test_low_confidence_ocr_sets_flag_and_counts_in_get_documents(
         assert pages[1].low_confidence is False
         assert pages[1].ocr_confidence == pytest.approx(85.0)
 
+    monkeypatch.setenv("JWT_SECRET", TEST_JWT_SECRET)
+    configure_worker(connection=fakeredis.FakeRedis(), is_async=False)
     _runtime_overrides.clear()
-    with TestClient(app) as client:
-        docs_resp = client.get("/documents")
-        assert docs_resp.status_code == 200
-        docs = docs_resp.json()
-        assert len(docs) == 1
-        assert docs[0]["ocr_pages_count"] == 2
-        assert docs[0]["low_confidence_pages_count"] == 1
+    try:
+        with TestClient(app) as client:
+            reg = client.post("/auth/register", json={"email": "ocr@example.com", "password": "password123"})
+            uid = reg.json()["user_id"]
+            token = client.post(
+                "/auth/login", json={"email": "ocr@example.com", "password": "password123"}
+            ).json()["access_token"]
+            with get_session(db_url) as session:
+                doc = session.get(Document, result["doc_id"])
+                if doc is not None:
+                    doc.user_id = uid
+            docs_resp = client.get("/documents", headers={"Authorization": f"Bearer {token}"})
+            assert docs_resp.status_code == 200
+            docs = docs_resp.json()
+            assert len(docs) == 1
+            assert docs[0]["ocr_pages_count"] == 2
+            assert docs[0]["low_confidence_pages_count"] == 1
+    finally:
+        configure_worker(connection=None, is_async=None)
 
 
 def test_ocr_disabled_leaves_scanned_page_skipped(

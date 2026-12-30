@@ -15,3 +15,8 @@ python-multipart
 pytesseract
 pillow
 rank-bm25
+bcrypt
+PyJWT
+redis
+rq
+fakeredis

@@ -17,6 +17,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     Uuid,
     create_engine,
     event,
@@ -40,16 +41,47 @@ class Base(DeclarativeBase):
     """Base declarative class for SQLAlchemy ORM models."""
 
 
+class User(Base):
+    """Registered user account."""
+
+    __tablename__ = "users"
+
+    user_id: Mapped[str] = mapped_column(
+        Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+
+    documents: Mapped[list["Document"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
+    )
+    chat_sessions: Mapped[list["ChatSession"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
+    )
+
+
 class Document(Base):
     """Uploaded PDF document metadata and indexing status."""
 
     __tablename__ = "documents"
+    __table_args__ = (
+        UniqueConstraint("user_id", "sha256", name="uq_documents_user_sha256"),
+    )
 
     doc_id: Mapped[str] = mapped_column(
         Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4())
     )
+    user_id: Mapped[str | None] = mapped_column(
+        Uuid(as_uuid=False),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     file_name: Mapped[str] = mapped_column(String(255), nullable=False)
-    sha256: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     file_size_kb: Mapped[int] = mapped_column(Integer, nullable=False)
     page_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="processing")
@@ -58,6 +90,7 @@ class Document(Base):
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
 
+    user: Mapped[User | None] = relationship(back_populates="documents")
     pages: Mapped[list["Page"]] = relationship(
         back_populates="document", cascade="all, delete-orphan"
     )
@@ -123,11 +156,18 @@ class ChatSession(Base):
     session_id: Mapped[str] = mapped_column(
         Uuid(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4())
     )
+    user_id: Mapped[str | None] = mapped_column(
+        Uuid(as_uuid=False),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     title: Mapped[str] = mapped_column(String(255), nullable=False, default="New chat")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
 
+    user: Mapped[User | None] = relationship(back_populates="chat_sessions")
     messages: Mapped[list["Message"]] = relationship(
         back_populates="session", cascade="all, delete-orphan"
     )
@@ -271,6 +311,66 @@ def _migrate_pages_table(engine: Engine) -> None:
                 conn.execute(text(ddl))
 
 
+def _migrate_auth_columns(engine: Engine) -> None:
+    """Add user_id to documents/chat_sessions and migrate documents unique constraint to (user_id, sha256)."""
+    inspector = inspect(engine)
+    table_names = set(inspector.get_table_names())
+
+    if "chat_sessions" in table_names:
+        session_cols = {col["name"] for col in inspector.get_columns("chat_sessions")}
+        if "user_id" not in session_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE chat_sessions ADD COLUMN user_id UUID"))
+
+    if "documents" in table_names:
+        doc_cols = {col["name"] for col in inspector.get_columns("documents")}
+        if "user_id" not in doc_cols:
+            with engine.connect() as conn:
+                conn.execute(text("PRAGMA foreign_keys=OFF"))
+                trans = conn.begin()
+                try:
+                    conn.execute(
+                        text(
+                            """
+                            CREATE TABLE documents_new (
+                                doc_id UUID NOT NULL PRIMARY KEY,
+                                user_id UUID REFERENCES users(user_id) ON DELETE CASCADE,
+                                file_name VARCHAR(255) NOT NULL,
+                                sha256 VARCHAR(64) NOT NULL,
+                                file_size_kb INTEGER NOT NULL,
+                                page_count INTEGER NOT NULL,
+                                status VARCHAR(20) NOT NULL,
+                                error_message TEXT,
+                                uploaded_at DATETIME NOT NULL,
+                                CONSTRAINT uq_documents_user_sha256 UNIQUE (user_id, sha256)
+                            )
+                            """
+                        )
+                    )
+                    conn.execute(
+                        text(
+                            """
+                            INSERT INTO documents_new
+                                (doc_id, user_id, file_name, sha256, file_size_kb, page_count, status, error_message, uploaded_at)
+                            SELECT
+                                doc_id, NULL, file_name, sha256, file_size_kb, page_count, status, error_message, uploaded_at
+                            FROM documents
+                            """
+                        )
+                    )
+                    conn.execute(text("DROP TABLE documents"))
+                    conn.execute(text("ALTER TABLE documents_new RENAME TO documents"))
+                    conn.execute(
+                        text("CREATE INDEX IF NOT EXISTS ix_documents_user_id ON documents (user_id)")
+                    )
+                    trans.commit()
+                except Exception:
+                    trans.rollback()
+                    raise
+                finally:
+                    conn.execute(text("PRAGMA foreign_keys=ON"))
+
+
 def init_db(database_url: str | None = None) -> Engine:
     """Initialize database tables once per URL and return the SQLAlchemy Engine."""
     resolved_url = get_settings().database_url if database_url is None else database_url
@@ -279,6 +379,7 @@ def init_db(database_url: str | None = None) -> Engine:
         if resolved_url not in _INITIALIZED_URLS:
             Base.metadata.create_all(engine)
             _migrate_pages_table(engine)
+            _migrate_auth_columns(engine)
             _INITIALIZED_URLS.add(resolved_url)
     return engine
 
@@ -307,11 +408,15 @@ def get_session(database_url: str | None = None) -> Iterator[Session]:
 def delete_documents_by_file_name(
     file_name: str,
     *,
+    user_id: str | None = None,
     database_url: str | None = None,
 ) -> int:
-    """Delete all document rows (and cascaded pages/chunks) matching file_name."""
+    """Delete all document rows (and cascaded pages/chunks) matching file_name and optional user_id."""
     with get_session(database_url) as session:
-        docs = session.scalars(select(Document).where(Document.file_name == file_name)).all()
+        stmt = select(Document).where(Document.file_name == file_name)
+        if user_id is not None:
+            stmt = stmt.where(Document.user_id == user_id)
+        docs = session.scalars(stmt).all()
         count = len(docs)
         for doc in docs:
             session.delete(doc)
