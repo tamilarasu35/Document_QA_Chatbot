@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -56,44 +57,136 @@ def _request(
         raise ApiClientError(f"Could not reach API server: {exc}") from exc
 
 
+def _auth_headers(token: str | None) -> dict[str, str]:
+    """Build Authorization Bearer header when a token is provided."""
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def register_api(
+    api_url: str,
+    email: str,
+    password: str,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Register a new user account via POST /auth/register."""
+    base = api_url.rstrip("/")
+    return dict(
+        _request(
+            "POST",
+            f"{base}/auth/register",
+            json={"email": email, "password": password},
+            client=client,
+        )
+    )
+
+
+def login_api(
+    api_url: str,
+    email: str,
+    password: str,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Log in via POST /auth/login and return access_token and token_type."""
+    base = api_url.rstrip("/")
+    return dict(
+        _request(
+            "POST",
+            f"{base}/auth/login",
+            json={"email": email, "password": password},
+            client=client,
+        )
+    )
+
+
+def fetch_job_status_api(
+    api_url: str,
+    job_id: str,
+    token: str | None = None,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Poll background indexing status from GET /jobs/{job_id}."""
+    base = api_url.rstrip("/")
+    return dict(
+        _request(
+            "GET",
+            f"{base}/jobs/{job_id}",
+            headers=_auth_headers(token),
+            client=client,
+        )
+    )
+
+
 def fetch_documents(
     api_url: str,
+    token: str | None = None,
     client: httpx.Client | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch indexed documents from GET /documents."""
     base = api_url.rstrip("/")
-    return list(_request("GET", f"{base}/documents", client=client))
+    return list(
+        _request(
+            "GET",
+            f"{base}/documents",
+            headers=_auth_headers(token),
+            client=client,
+        )
+    )
 
 
 def upload_pdf(
     api_url: str,
     file_name: str,
     file_bytes: bytes,
+    token: str | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """Upload a PDF to POST /documents."""
     base = api_url.rstrip("/")
     files = {"file": (file_name, file_bytes, "application/pdf")}
-    return dict(_request("POST", f"{base}/documents", files=files, client=client))
+    return dict(
+        _request(
+            "POST",
+            f"{base}/documents",
+            files=files,
+            headers=_auth_headers(token),
+            client=client,
+        )
+    )
 
 
 def delete_document_api(
     api_url: str,
     doc_id: str,
+    token: str | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """Delete a document via DELETE /documents/{doc_id}."""
     base = api_url.rstrip("/")
-    return dict(_request("DELETE", f"{base}/documents/{doc_id}", client=client))
+    return dict(
+        _request(
+            "DELETE",
+            f"{base}/documents/{doc_id}",
+            headers=_auth_headers(token),
+            client=client,
+        )
+    )
 
 
 def create_session_api(
     api_url: str,
+    token: str | None = None,
     client: httpx.Client | None = None,
 ) -> str:
     """Create a new chat session via POST /sessions and return session_id."""
     base = api_url.rstrip("/")
-    data = dict(_request("POST", f"{base}/sessions", client=client))
+    data = dict(
+        _request(
+            "POST",
+            f"{base}/sessions",
+            headers=_auth_headers(token),
+            client=client,
+        )
+    )
     return str(data["session_id"])
 
 
@@ -102,6 +195,7 @@ def ask_question_api(
     session_id: str,
     question: str,
     file_name: str | None = None,
+    token: str | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """Send a question to POST /ask and return answer, citations, and sources."""
@@ -109,7 +203,15 @@ def ask_question_api(
     payload: dict[str, Any] = {"session_id": session_id, "question": question}
     if file_name:
         payload["file_name"] = file_name
-    return dict(_request("POST", f"{base}/ask", json=payload, client=client))
+    return dict(
+        _request(
+            "POST",
+            f"{base}/ask",
+            json=payload,
+            headers=_auth_headers(token),
+            client=client,
+        )
+    )
 
 
 def _iter_sse_events(response: httpx.Response) -> Iterator[tuple[str, dict[str, Any]]]:
@@ -145,6 +247,7 @@ def stream_ask_api(
     session_id: str,
     question: str,
     file_name: str | None = None,
+    token: str | None = None,
     client: httpx.Client | None = None,
 ) -> Iterator[tuple[str, dict[str, Any]]]:
     """Stream SSE events from POST /ask/stream yielding (event_name, payload)."""
@@ -152,16 +255,21 @@ def stream_ask_api(
     payload: dict[str, Any] = {"session_id": session_id, "question": question}
     if file_name:
         payload["file_name"] = file_name
+    headers = _auth_headers(token)
 
     try:
         if client is not None:
-            with client.stream("POST", f"{base}/ask/stream", json=payload) as response:
+            with client.stream(
+                "POST", f"{base}/ask/stream", json=payload, headers=headers
+            ) as response:
                 response.raise_for_status()
                 yield from _iter_sse_events(response)
         else:
             with (
                 httpx.Client(timeout=120.0) as managed_client,
-                managed_client.stream("POST", f"{base}/ask/stream", json=payload) as response,
+                managed_client.stream(
+                    "POST", f"{base}/ask/stream", json=payload, headers=headers
+                ) as response,
             ):
                 response.raise_for_status()
                 yield from _iter_sse_events(response)
@@ -174,17 +282,19 @@ def stream_ask_api(
 def fetch_citation_image_api(
     api_url: str,
     chunk_id: str,
+    token: str | None = None,
     client: httpx.Client | None = None,
 ) -> tuple[bytes, str | None]:
     """Fetch a highlighted citation page PNG from GET /citations/{chunk_id}/image."""
     base = api_url.rstrip("/")
     url = f"{base}/citations/{chunk_id}/image"
+    headers = _auth_headers(token)
     try:
         if client is not None:
-            response = client.get(url)
+            response = client.get(url, headers=headers)
         else:
             with httpx.Client(timeout=60.0) as managed_client:
-                response = managed_client.get(url)
+                response = managed_client.get(url, headers=headers)
         response.raise_for_status()
         return response.content, response.headers.get("X-Highlight")
     except httpx.HTTPStatusError as exc:
@@ -197,6 +307,7 @@ def submit_feedback_api(
     api_url: str,
     message_id: str,
     feedback: str,
+    token: str | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """Submit thumbs up/down/none feedback via POST /messages/{message_id}/feedback."""
@@ -206,6 +317,7 @@ def submit_feedback_api(
             "POST",
             f"{base}/messages/{message_id}/feedback",
             json={"feedback": feedback},
+            headers=_auth_headers(token),
             client=client,
         )
     )
@@ -223,7 +335,7 @@ def format_status_chip(status: str) -> str:
     return normalized
 
 
-def _init_session_state(api_url: str) -> None:
+def _init_session_state(api_url: str, token: str) -> None:
     """Initialize Streamlit session_state keys and ensure a chat session exists."""
     st.session_state.setdefault("messages", [])
     st.session_state.setdefault("is_loading", False)
@@ -232,21 +344,81 @@ def _init_session_state(api_url: str) -> None:
     st.session_state.setdefault("citation_preview_by_msg", {})
     if "session_id" not in st.session_state or not st.session_state["session_id"]:
         try:
-            st.session_state["session_id"] = create_session_api(api_url)
+            st.session_state["session_id"] = create_session_api(api_url, token=token)
         except ApiClientError as exc:
             st.session_state["session_id"] = ""
             st.error(str(exc))
 
 
-def _render_sidebar(api_url: str) -> list[dict[str, Any]]:
-    """Render sidebar upload, documents list with delete confirmation, new chat, and settings."""
+def _render_auth_screen(api_url: str) -> None:
+    """Render Sign in / Create account tabs when the user is not authenticated."""
+    st.info("Sign in or create an account to manage your private PDFs and chats.")
+    tab_login, tab_register = st.tabs(["Sign in", "Create account"])
+
+    with tab_login:
+        with st.form("login_form"):
+            email = st.text_input("Email", key="login_email")
+            password = st.text_input("Password", type="password", key="login_password")
+            submitted = st.form_submit_button("Sign in", use_container_width=True)
+        if submitted:
+            try:
+                data = login_api(api_url, email, password)
+                st.session_state["access_token"] = str(data["access_token"])
+                st.session_state["user_email"] = email.strip().lower()
+                st.session_state["session_id"] = ""
+                st.session_state["messages"] = []
+                st.session_state["citation_preview_by_msg"] = {}
+                st.rerun()
+            except ApiClientError as exc:
+                st.error(str(exc))
+
+    with tab_register:
+        with st.form("register_form"):
+            reg_email = st.text_input("Email", key="reg_email")
+            reg_password = st.text_input(
+                "Password (min 8 characters)", type="password", key="reg_password"
+            )
+            reg_submitted = st.form_submit_button("Create account", use_container_width=True)
+        if reg_submitted:
+            try:
+                register_api(api_url, reg_email, reg_password)
+                data = login_api(api_url, reg_email, reg_password)
+                st.session_state["access_token"] = str(data["access_token"])
+                st.session_state["user_email"] = reg_email.strip().lower()
+                st.session_state["session_id"] = ""
+                st.session_state["messages"] = []
+                st.session_state["citation_preview_by_msg"] = {}
+                st.success("Account created and signed in.")
+                st.rerun()
+            except ApiClientError as exc:
+                st.error(str(exc))
+
+
+def _render_sidebar(api_url: str, token: str) -> list[dict[str, Any]]:
+    """Render sidebar account info, upload, documents list, new chat, and settings."""
     settings = get_settings()
     with st.sidebar:
         st.header("DocQA")
+        if st.session_state.get("user_email"):
+            st.caption(f"Signed in as `{st.session_state['user_email']}`")
+        if st.button("Sign out", use_container_width=True):
+            for key in (
+                "access_token",
+                "user_email",
+                "session_id",
+                "messages",
+                "citation_preview_by_msg",
+                "feedback_by_message",
+                "confirm_delete_doc_id",
+            ):
+                st.session_state.pop(key, None)
+            st.rerun()
+
         if st.button("New chat", use_container_width=True):
             try:
-                st.session_state["session_id"] = create_session_api(api_url)
+                st.session_state["session_id"] = create_session_api(api_url, token=token)
                 st.session_state["messages"] = []
+                st.session_state["citation_preview_by_msg"] = {}
                 st.session_state["confirm_delete_doc_id"] = None
                 st.rerun()
             except ApiClientError as exc:
@@ -261,18 +433,36 @@ def _render_sidebar(api_url: str) -> list[dict[str, Any]]:
                         api_url,
                         uploaded_file.name,
                         uploaded_file.getvalue(),
+                        token=token,
                     )
                     if result.get("duplicate"):
                         st.info(f"Duplicate file: using existing {result['file_name']}.")
+                    elif result.get("job_id"):
+                        job_id = str(result["job_id"])
+                        final_status = "queued"
+                        final_error = None
+                        for _ in range(90):
+                            job = fetch_job_status_api(api_url, job_id, token=token)
+                            final_status = str(job.get("status", "queued"))
+                            final_error = job.get("error")
+                            if final_status in ("finished", "failed"):
+                                break
+                            time.sleep(0.5)
+                        if final_status == "finished":
+                            st.success(f"Indexed {uploaded_file.name}.")
+                        elif final_status == "failed":
+                            st.error(f"Indexing failed: {final_error or 'Unknown error.'}")
+                        else:
+                            st.info("Indexing is still running in the background.")
                     else:
-                        st.success(f"Indexed {result['file_name']} ({result['page_count']} pages).")
+                        st.success(f"Indexed {result['file_name']} ({result.get('page_count', 0)} pages).")
                 except ApiClientError as exc:
                     st.error(str(exc))
 
         st.subheader("Documents")
         documents: list[dict[str, Any]] = []
         try:
-            documents = fetch_documents(api_url)
+            documents = fetch_documents(api_url, token=token)
         except ApiClientError as exc:
             st.error(str(exc))
 
@@ -297,7 +487,7 @@ def _render_sidebar(api_url: str) -> list[dict[str, Any]]:
                     with c_yes:
                         if st.button("Confirm", key=f"confirm_{doc_id}"):
                             try:
-                                delete_document_api(api_url, doc_id)
+                                delete_document_api(api_url, doc_id, token=token)
                                 st.session_state["confirm_delete_doc_id"] = None
                                 st.rerun()
                             except ApiClientError as exc:
@@ -310,11 +500,17 @@ def _render_sidebar(api_url: str) -> list[dict[str, Any]]:
         with st.expander("Settings"):
             st.text_input("Top-k", value=str(settings.top_k), disabled=True)
             st.text_input("Score threshold", value=str(settings.score_threshold), disabled=True)
+            st.text_input("Retrieval mode", value=str(settings.retrieval_mode), disabled=True)
 
     return documents
 
 
-def _render_assistant_extras(api_url: str, msg: dict[str, Any], index: int) -> None:
+def _render_assistant_extras(
+    api_url: str,
+    token: str,
+    msg: dict[str, Any],
+    index: int,
+) -> None:
     """Render refusal warning or citations, expandable sources, and feedback buttons."""
     if msg.get("refused"):
         st.warning("I don't know. The documents don't contain enough evidence.")
@@ -335,7 +531,7 @@ def _render_assistant_extras(api_url: str, msg: dict[str, Any], index: int) -> N
                     ):
                         try:
                             png_bytes, x_highlight = fetch_citation_image_api(
-                                api_url, str(chunk_id)
+                                api_url, str(chunk_id), token=token
                             )
                             st.session_state["citation_preview_by_msg"][index] = {
                                 "label": label,
@@ -373,14 +569,14 @@ def _render_assistant_extras(api_url: str, msg: dict[str, Any], index: int) -> N
         with c_up:
             if st.button("👍", key=f"up_{message_id}_{index}"):
                 try:
-                    submit_feedback_api(api_url, message_id, "up")
+                    submit_feedback_api(api_url, message_id, "up", token=token)
                     st.session_state["feedback_by_message"][message_id] = "up"
                 except ApiClientError as exc:
                     st.error(str(exc))
         with c_down:
             if st.button("👎", key=f"down_{message_id}_{index}"):
                 try:
-                    submit_feedback_api(api_url, message_id, "down")
+                    submit_feedback_api(api_url, message_id, "down", token=token)
                     st.session_state["feedback_by_message"][message_id] = "down"
                 except ApiClientError as exc:
                     st.error(str(exc))
@@ -396,8 +592,13 @@ def main() -> None:
     settings = get_settings()
     api_url = settings.api_url
 
-    _init_session_state(api_url)
-    documents = _render_sidebar(api_url)
+    token = st.session_state.get("access_token")
+    if not token:
+        _render_auth_screen(api_url)
+        return
+
+    _init_session_state(api_url, token)
+    documents = _render_sidebar(api_url, token)
 
     ready_files = [
         str(doc["file_name"])
@@ -418,7 +619,7 @@ def main() -> None:
             else:
                 if not msg.get("refused"):
                     st.markdown(msg["content"])
-                _render_assistant_extras(api_url, msg, idx)
+                _render_assistant_extras(api_url, token, msg, idx)
 
     prompt = st.chat_input(
         "Ask a question about your documents...",
@@ -428,7 +629,7 @@ def main() -> None:
         session_id = st.session_state.get("session_id", "")
         if not session_id:
             try:
-                session_id = create_session_api(api_url)
+                session_id = create_session_api(api_url, token=token)
                 st.session_state["session_id"] = session_id
             except ApiClientError as exc:
                 st.error(str(exc))
@@ -449,6 +650,7 @@ def main() -> None:
                 session_id=session_id,
                 question=prompt,
                 file_name=selected_file,
+                token=token,
             ):
                 if event_name == "sources":
                     stream_state["sources"] = payload.get("sources", [])

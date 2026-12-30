@@ -153,11 +153,11 @@ def test_streamlit_app_renders_with_mocked_backend(monkeypatch: pytest.MonkeyPat
     """AppTest renders sidebar, document filter, and cited answers without network calls."""
     import ui.streamlit_app as app_module
 
-    monkeypatch.setattr(app_module, "create_session_api", lambda _url: "sess-test")
+    monkeypatch.setattr(app_module, "create_session_api", lambda _url, token=None: "sess-test")
     monkeypatch.setattr(
         app_module,
         "fetch_documents",
-        lambda _url: [
+        lambda _url, token=None: [
             {
                 "doc_id": "d1",
                 "file_name": "Leave_Policy.pdf",
@@ -167,7 +167,7 @@ def test_streamlit_app_renders_with_mocked_backend(monkeypatch: pytest.MonkeyPat
             }
         ],
     )
-    def _fake_stream(_url, session_id, question, file_name=None):
+    def _fake_stream(_url, session_id, question, file_name=None, token=None):
         yield (
             "sources",
             {
@@ -210,6 +210,8 @@ def test_streamlit_app_renders_with_mocked_backend(monkeypatch: pytest.MonkeyPat
         main()
 
     at = AppTest.from_function(_run_app, default_timeout=15)
+    at.session_state["access_token"] = "test-bearer-token"
+    at.session_state["user_email"] = "tester@example.com"
     at.run()
     assert not at.exception
     assert at.session_state["session_id"] == "sess-test"
